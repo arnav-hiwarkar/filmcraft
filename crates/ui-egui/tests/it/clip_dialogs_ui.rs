@@ -414,6 +414,34 @@ fn quitting_with_unsaved_changes_asks_to_save() {
     d.confirm_quit("Don't Save");
 }
 
+/// The unsaved-changes question is the suite's shared dialog: Don't Save, Cancel and Save from
+/// left to right (Save, Don't Save, Cancel on Windows), never Yes or No, and each automation id
+/// clicks the button that says it.
+#[test]
+fn close_question_asks_dont_save_cancel_save_in_that_order() {
+    let mut d = Driver::demo();
+    d.edit();
+    d.menu("file.closeProject");
+    d.frames(2);
+    let order: [(&str, &str); 3] = if cfg!(windows) {
+        [("closeProject.save", "Save"), ("closeProject.dontSave", "Don't Save"), ("closeProject.cancel", "Cancel")]
+    } else {
+        [("closeProject.dontSave", "Don't Save"), ("closeProject.cancel", "Cancel"), ("closeProject.save", "Save")]
+    };
+    let mut lefts = Vec::new();
+    for (id, label) in order {
+        let button = d.harness.get_by_role_and_label(Role::Button, label).rect();
+        let element = d.element(id).unwrap_or_else(|| panic!("{id} is registered"));
+        let center = egui::pos2(element[0] + element[2] / 2.0, element[1] + element[3] / 2.0);
+        assert!(button.contains(center), "{id} is on the {label} button");
+        lefts.push(button.left());
+    }
+    assert!(lefts.is_sorted(), "{order:?} from left to right: {lefts:?}");
+    for word in ["Yes", "No"] {
+        assert!(d.harness.query_by_role_and_label(Role::Button, word).is_none(), "no {word} button");
+    }
+}
+
 /// #1943: the macOS menu bar's Quit (Cmd+Q) sends `app.quit` to the command inbox; with unsaved
 /// changes that closes the window through the prompt instead of quitting outright.
 #[test]
