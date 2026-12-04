@@ -762,22 +762,37 @@ pub fn show_unsaved(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
 
 /// Registers the shared dialog's answer buttons, `answers` (automation suffix, label) in the order
 /// it gives them, as `<pre>.<suffix>`: they are the clickable widgets of its footer row, left to
-/// right. On Windows the shared footer puts the accepting answer (the last one) first.
+/// right. On Windows the shared footer puts the accepting answer (the last one) first. A hovered
+/// answer shows the pointing hand, as the app's other dialog buttons do.
 pub(crate) fn register_answers<const N: usize>(app: &mut FilmcraftApp, dialog: &egui::Response, pre: &str, mut answers: [(&str, &str); N]) {
-    if craft_ui::runtime::windows::os_of(&dialog.ctx) == craft_host::target::Os::Windows {
+    let ctx = &dialog.ctx;
+    if craft_ui::runtime::windows::os_of(ctx) == craft_host::target::Os::Windows {
         answers.rotate_right(1);
     }
-    let mut rects: Vec<egui::Rect> = dialog.ctx.viewport(|v| {
+    let clickable: Vec<egui::Rect> = ctx.viewport(|v| {
         v.this_pass.widgets.get_layer(dialog.layer_id).filter(|w| w.sense.senses_click() && dialog.rect.contains_rect(w.rect)).map(|w| w.rect).collect()
     });
+    // Only the innermost ones: the layer's own `Area` senses a click over the whole dialog (egui's
+    // bring-to-front), and a widget that holds others would pass for one more button of the row.
+    let mut rects: Vec<egui::Rect> = clickable.iter().copied().filter(|r| !clickable.iter().any(|inner| inner != r && r.contains_rect(*inner))).collect();
     let Some(bottom) = rects.iter().map(|r| r.center().y).max_by(f32::total_cmp) else { return };
     rects.retain(|r| (r.center().y - bottom).abs() < r.height() / 2.0);
     rects.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    rects.dedup();
     if rects.len() != N {
         return;
     }
+    // the pointer over an answer, with the dialog the layer it is on
+    let pointer = ctx.pointer_hover_pos().filter(|p| ctx.layer_id_at(*p) == Some(dialog.layer_id));
     for ((suffix, label), rect) in answers.into_iter().zip(rects) {
         app.auto.add(&format!("{pre}.{suffix}"), rect, label);
+        if pointer.is_some_and(|p| rect.contains(p)) {
+            craft_ui::runtime::cursor::request(
+                ctx,
+                craft_behavior::Cursor::System(craft_behavior::CursorIcon::PointingHand),
+                craft_behavior::CursorPriority::Hover,
+            );
+        }
     }
 }
 
