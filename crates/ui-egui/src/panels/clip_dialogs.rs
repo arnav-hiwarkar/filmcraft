@@ -39,7 +39,7 @@
 
 use crate::widgets::CenteredDialog as _;
 use craft_quit::{CloseAnswer, CloseScope};
-use craft_ui::dialog::UnsavedChangesDialog;
+use craft_ui::dialog::{UnsavedChangesDialog, UnsavedChangesOutput};
 use egui::RichText;
 use filmcraft_project::{AudioChannelMap, AudioChannels, ItemKind, TrackKind};
 use serde_json::{Value, json};
@@ -739,7 +739,7 @@ pub fn show_unsaved(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     if !d.error.is_empty() {
         dialog = dialog.reason(d.error.clone());
     }
-    let out = dialog.show(ui);
+    let out = show_question(app, ui, "unsaved", dialog);
     let answers = [("dontSave", "Don't Save"), ("cancel", "Cancel"), ("save", "Save")];
     register_answers(app, &out.response, pre, answers);
     let Some(answer) = out.answer else { return };
@@ -758,6 +758,21 @@ pub fn show_unsaved(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
             }
         }
     }
+}
+
+/// Shows the shared unsaved-changes `dialog` for the question `kind`. Shown without a dialog host,
+/// the dialog keeps its open state for the session under its id and closes itself when answered,
+/// so the same id would stay closed when the app asks again (Cancel, then Quit again; a failed
+/// save that keeps the question). Each question asked after an answer therefore gets an id of its
+/// own, and the dialog sits in a `Ui` of its own, so its id does not depend on what else the
+/// frame shows.
+pub(crate) fn show_question(app: &mut FilmcraftApp, ui: &mut egui::Ui, kind: &str, dialog: UnsavedChangesDialog) -> UnsavedChangesOutput {
+    let mut scope = ui.new_child(egui::UiBuilder::new().id_salt(("unsaved-question", kind, app.ui.unsaved_answered)));
+    let out = dialog.show(&mut scope);
+    if out.answer.is_some() || out.closed.is_some() {
+        app.ui.unsaved_answered = app.ui.unsaved_answered.wrapping_add(1);
+    }
+    out
 }
 
 /// Registers the shared dialog's answer buttons, `answers` (automation suffix, label) in the order

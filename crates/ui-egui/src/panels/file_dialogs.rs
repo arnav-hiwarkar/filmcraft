@@ -114,7 +114,8 @@ pub fn show_revert(app: &mut FilmcraftApp, ui: &mut Ui) {
         return;
     }
     let file = app.session.path.as_deref().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let out = UnsavedChangesDialog::new(CloseScope::Revert, file).document_wording(true).show(ui);
+    let dialog = UnsavedChangesDialog::new(CloseScope::Revert, file).document_wording(true);
+    let out = crate::panels::clip_dialogs::show_question(app, ui, "revert", dialog);
     crate::panels::clip_dialogs::register_answers(app, &out.response, "revert", [("cancel", "Cancel"), ("revert", "Revert")]);
     let Some(answer) = out.answer else { return };
     if answer.answer == CloseAnswer::DontSave
