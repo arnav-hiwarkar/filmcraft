@@ -6,14 +6,18 @@
 //!   can't silently replace the original.
 //! - **Offline detection.** Opening a project checks that every file exists ([`scan`]); missing
 //!   items render the offline slate (the media pool) and the frontend shows the Link Media dialog.
+//!   With [`MediaCheck::background`] on (the desktop app), the check after an open, a recovery or
+//!   an import runs on a worker thread, so a slow network share never holds up the interface; the
+//!   result is applied when the frontend (or the next command) polls ([`Session::poll_media_check`]).
 //! - **Matching.** [`check_candidate`] compares a candidate with the clip: file name, extension,
 //!   fingerprint ("Clip ID"), duration, media start (timecode) and stream metadata.
 //! - **Relink others automatically.** Linking one file derives a folder remap (the old path's
 //!   prefix → the new one) and applies it to every other missing file, checking each one.
 //! - **Search.** [`search`] walks a folder for files named like the missing ones.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
 
 use filmcraft_media::MediaInfo;
 use filmcraft_project::{ItemId, ItemKind, MediaIdentity, MediaRef, Project};
@@ -107,7 +111,7 @@ fn split_ext(name: &str) -> (&str, &str) {
 /// Every media item whose file is missing (or that was made offline), in project order. A
 /// stored path the media pool does not follow ([`MediaPool::follow`]) counts as missing.
 pub fn scan(p: &Project, pool: &MediaPool, services: &dyn Services) -> Vec<Missing> {
-    scan_items(p.items.values(), pool, services)
+    scan_items(p.items.values(), |path| file_exists(pool, services, path))
 }
 
 /// Whether the stored `path` names a file the media pool may open.
@@ -115,8 +119,9 @@ fn file_exists(pool: &MediaPool, services: &dyn Services, path: &str) -> bool {
     pool.follow(path).is_ok_and(|file| services.file_size(&file).is_ok())
 }
 
-pub(crate) fn scan_items<'a>(items: impl IntoIterator<Item = &'a filmcraft_project::ProjectItem>, pool: &MediaPool, services: &dyn Services) -> Vec<Missing> {
-    let exists = |path: &str| file_exists(pool, services, path);
+/// [`scan`] of `items`, with `exists` telling whether a stored path names a file. A proxy is
+/// asked about only when its media file exists.
+pub(crate) fn scan_items<'a>(items: impl IntoIterator<Item = &'a filmcraft_project::ProjectItem>, mut exists: impl FnMut(&str) -> bool) -> Vec<Missing> {
     let mut out = Vec::new();
     for it in items {
         let ItemKind::Media(m) = &it.kind else { continue };
@@ -148,8 +153,147 @@ pub(crate) fn scan_items<'a>(items: impl IntoIterator<Item = &'a filmcraft_proje
 /// Rescan and remember the result. Returns the list.
 pub fn refresh(s: &mut Session) -> Vec<Missing> {
     let list = scan(&s.project, &s.media, &*s.services);
-    s.offline.missing = list.iter().filter(|m| m.status != "proxyMissing").map(|m| ItemId(m.item)).collect();
+    remember(s, &list);
     list
+}
+
+fn remember(s: &mut Session, list: &[Missing]) {
+    s.offline.missing = list.iter().filter(|m| m.status != "proxyMissing").map(|m| ItemId(m.item)).collect();
+}
+
+/// Each stored path a scan asked about → whether it named a file.
+type Probes = HashMap<String, bool>;
+
+/// The answers [`scan`] of `p` gets, asked once per path (the worker thread's half of the check).
+pub(crate) fn probe(p: &Project, pool: &MediaPool, services: &dyn Services) -> Probes {
+    let mut probes = Probes::new();
+    scan_items(p.items.values(), |path| *probes.entry(path.to_string()).or_insert_with(|| file_exists(pool, services, path)));
+    probes
+}
+
+/// The missing-media check after an open, a recovery or an import ([`Session::media_check`]).
+#[derive(Default)]
+pub struct MediaCheck {
+    /// Run the check on a worker thread and apply it on [`Session::poll_media_check`] (a frontend
+    /// with a frame loop: the desktop app). Off, the check runs where it is asked for; the web
+    /// build has no threads and always does.
+    pub background: bool,
+    pending: Option<Pending>,
+}
+
+/// A check running on a worker thread.
+struct Pending {
+    /// [`Session::document_epoch`] when it began: its answers are about that document only.
+    epoch: u64,
+    worker: JoinHandle<Probes>,
+    then: Then,
+}
+
+/// What is left to do once a check has its answer (besides remembering the missing items).
+#[derive(Default)]
+struct Then {
+    /// A project was opened or recovered: say what is missing and ask for it.
+    opened: bool,
+    /// Items missing before the check: each one that came back drops the slate the media pool
+    /// cached for it, so the monitors show the file again.
+    was_missing: BTreeSet<ItemId>,
+}
+
+impl Then {
+    fn merge(&mut self, other: Then) {
+        self.opened |= other.opened;
+        self.was_missing.extend(other.was_missing);
+    }
+}
+
+/// Rescan and do `then`'s work. Returns the list, or `None` when the check runs on a worker
+/// thread and is applied later ([`MediaCheck::background`]).
+fn check(s: &mut Session, mut then: Then) -> Option<Vec<Missing>> {
+    if !s.media_check.background || cfg!(target_arch = "wasm32") {
+        let list = refresh(s);
+        finish(s, &list, then);
+        return Some(list);
+    }
+    // A check still running for this document is replaced, but what it still had to do is not
+    // dropped: an open's question must survive the import that follows it.
+    if let Some(old) = s.media_check.pending.take()
+        && old.epoch == s.document_epoch
+    {
+        then.merge(old.then);
+    }
+    let (project, pool, services) = (s.project.clone(), s.media.clone(), s.services.clone());
+    match std::thread::Builder::new().name("missing-media".into()).spawn(move || probe(&project, &pool, &*services)) {
+        Ok(worker) => {
+            s.media_check.pending = Some(Pending { epoch: s.document_epoch, worker, then });
+            None
+        }
+        Err(e) => {
+            log::warn!("missing-media check runs on the interface thread: {e}");
+            let list = refresh(s);
+            finish(s, &list, then);
+            Some(list)
+        }
+    }
+}
+
+/// The work a check leaves after [`remember`]ing its list.
+fn finish(s: &mut Session, list: &[Missing], then: Then) {
+    if then.opened {
+        say_missing(s, list);
+    }
+    for item in then.was_missing.iter().filter(|i| !s.offline.missing.contains(i)) {
+        s.media.remove(*item);
+    }
+}
+
+impl Session {
+    /// Apply a finished background missing-media check ([`MediaCheck::background`]); does nothing
+    /// while it runs. Never waits for the file system: the paths the worker asked about take its
+    /// answers, and only a path the project gained since (a file linked meanwhile) is asked here.
+    /// A check of a document that has since been replaced is dropped.
+    pub fn poll_media_check(&mut self) {
+        if !self.media_check.pending.as_ref().is_some_and(|p| p.worker.is_finished()) {
+            return;
+        }
+        let Some(pending) = self.media_check.pending.take() else { return };
+        if pending.epoch != self.document_epoch {
+            return;
+        }
+        let probes = match pending.worker.join() {
+            Ok(probes) => probes,
+            Err(_) => {
+                log::warn!("the missing-media check stopped; checking on the interface thread");
+                Probes::new()
+            }
+        };
+        let list = {
+            let (pool, services) = (&self.media, &*self.services);
+            scan_items(self.project.items.values(), |path| probes.get(path).copied().unwrap_or_else(|| file_exists(pool, services, path)))
+        };
+        remember(self, &list);
+        finish(self, &list, pending.then);
+    }
+
+    /// Whether a background missing-media check is still to be applied ([`Session::poll_media_check`]).
+    pub fn media_check_running(&self) -> bool {
+        self.media_check.pending.is_some()
+    }
+}
+
+/// The value results carry beside a `missingMedia` of `null`: the check is still running.
+pub(crate) const CHECK_RUNNING: &str = "running";
+
+/// After an import: rescan, and drop the slate of every item that came back. `None` while the
+/// check runs in the background.
+pub(crate) fn refresh_imported(s: &mut Session) -> Option<Vec<Missing>> {
+    let was_missing = s.offline.missing.iter().copied().collect();
+    check(s, Then { was_missing, ..Then::default() })
+}
+
+/// Rescan after a change that may have made items missing or brought them back (in the
+/// background when [`MediaCheck::background`] is on).
+pub(crate) fn refresh_soon(s: &mut Session) {
+    check(s, Then::default());
 }
 
 /// Which properties must match (Link Media ▸ Match File Properties) and how to relink.
@@ -860,9 +1004,14 @@ fn offline_all(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"offline": s.offline.missing.iter().map(|i| i.0).collect::<Vec<_>>()}))
 }
 
-/// After a project opens: find missing files and ask for them.
-pub fn on_open(s: &mut Session) -> usize {
-    let list = refresh(s);
+/// After a project opens: find missing files and ask for them. Returns how many items are missing
+/// or offline, or `None` while the check runs in the background.
+pub fn on_open(s: &mut Session) -> Option<usize> {
+    check(s, Then { opened: true, ..Then::default() }).map(|list| list.len())
+}
+
+/// Tell the user about the missing media of a project just opened, and ask for it.
+fn say_missing(s: &mut Session, list: &[Missing]) {
     let refused: Vec<String> =
         list.iter().filter(|m| m.status == "missing").filter_map(|m| s.media.follow(&m.path).err().map(|why| format!("{} ({why})", m.path))).collect();
     if !refused.is_empty() {
@@ -875,5 +1024,4 @@ pub fn on_open(s: &mut Session) -> usize {
     if missing > 0 {
         s.toast(format!("{missing} media file(s) are missing; File > Link Media… reconnects them"));
     }
-    list.len()
 }

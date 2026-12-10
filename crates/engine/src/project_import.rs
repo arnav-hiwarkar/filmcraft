@@ -4,7 +4,11 @@ use filmcraft_interchange::Imported;
 use filmcraft_project::{BinId, ItemId, MediaRef, Project};
 use serde_json::{Value, json};
 
+use crate::relink::Missing;
 use crate::{EngineError, MediaPool, Result, Services, Session};
+
+/// The `format` of an import report ([`import`]).
+const FORMAT: &str = "FilmCraft Project";
 
 pub(crate) fn is_project_file(path: &str) -> bool {
     std::path::Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("fcproj"))
@@ -53,10 +57,30 @@ pub(crate) fn import(s: &mut Session, path: &str, bin: Option<BinId>) -> Result<
         }
     }
     s.media.add_stored_paths(stored, Some(path));
-    let missing = crate::relink::scan_items(s.project.items.range(first..).map(|(_, item)| item), &s.media, &*s.services);
-    Ok(
-        json!({"format": "FilmCraft Project", "path": path, "items": items, "sequences": sequences.iter().map(|id| id.0).collect::<Vec<_>>(), "missingMedia": missing}),
-    )
+    // `missingMedia` comes from the check `file.import` runs over the whole project afterwards
+    // ([`report_missing`]), so the new items' files are asked about once.
+    Ok(json!({"format": FORMAT, "path": path, "items": items, "sequences": sequences.iter().map(|id| id.0).collect::<Vec<_>>()}))
+}
+
+/// Whether `report` is a project import's report ([`import`]).
+pub(crate) fn is_report(report: &Value) -> bool {
+    report["format"] == FORMAT
+}
+
+/// Fill a project import's report with the missing media among its items, from the project's
+/// missing list (`None`: the check is still running in the background, so `missingMedia` is null
+/// and `missingMediaCheck` says so, rather than reporting nothing missing).
+pub(crate) fn report_missing(report: &mut Value, missing: Option<&[Missing]>) {
+    match missing {
+        Some(list) => {
+            let items: Vec<u64> = report["items"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+            report["missingMedia"] = json!(list.iter().filter(|m| items.contains(&m.item)).collect::<Vec<_>>());
+        }
+        None => {
+            report["missingMedia"] = Value::Null;
+            report["missingMediaCheck"] = json!(crate::relink::CHECK_RUNNING);
+        }
+    }
 }
 
 fn media_paths(project: &Project) -> impl Iterator<Item = &String> {

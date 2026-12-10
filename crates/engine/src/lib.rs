@@ -650,6 +650,9 @@ pub struct Session {
     pub media_stamps: std::collections::HashMap<String, media_watch::Stamp>,
     /// The stamps being taken on a worker thread ([`Session::start_media_scan`]).
     pub media_scan: Option<media_watch::MediaScan>,
+    /// The missing-media check after an open, a recovery or an import, and whether it runs on a
+    /// worker thread ([`Session::poll_media_check`]).
+    pub media_check: relink::MediaCheck,
 }
 
 /// An export advanced a batch at a time on the host's thread ([`Session::pump_jobs`]).
@@ -785,6 +788,7 @@ impl Session {
             command_origin: None,
             media_stamps: Default::default(),
             media_scan: None,
+            media_check: Default::default(),
         }
     }
 
@@ -965,13 +969,21 @@ impl Session {
         self.revision != self.saved_revision
     }
 
+    /// Headless sessions (CLI, MCP, control channel) have no UI frame loop calling
+    /// `poll_persistence`: apply background mask tracking (#3302) and a finished background
+    /// missing-media check before each command, so a caller sees them once they are done.
+    fn poll_before_command(&mut self) {
+        if !self.mask_jobs.is_empty() {
+            masks::poll(self);
+        }
+        self.poll_media_check();
+    }
+
     /// Run a command by id.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value> {
         let spec = commands::find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
-        // headless sessions (CLI, MCP, control channel) have no UI frame loop calling
-        // `poll_persistence`: apply background mask tracking before each command (#3302)
-        if self.exec_depth == 0 && !self.mask_jobs.is_empty() {
-            masks::poll(self);
+        if self.exec_depth == 0 {
+            self.poll_before_command();
         }
         let journal = spec.journal && !commands::reports_only(id, &params);
         if self.exec_depth == 0 && journal && self.trim_play.active() {
@@ -1402,7 +1414,7 @@ impl Session {
             for id in previous.items.keys().filter(|id| !self.project.items.contains_key(id)) {
                 self.media.remove(*id);
             }
-            relink::refresh(self);
+            relink::refresh_soon(self);
         }
         // A history change swaps the whole project, offline flags and all, without touching the
         // pool. The watcher stops looking at the file of media made offline, so that file may have

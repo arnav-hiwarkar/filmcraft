@@ -751,3 +751,225 @@ fn edl_media_relinked_at(fps: i64, rate: FrameRate) {
     assert_eq!(frame_rgba(&mut s, 6, 1.0).2, frame_rgba(&mut next_to_media, 6, 1.0).2, "same picture at {fps} fps");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---- The missing-media check on a worker thread (`MediaCheck::background`, the desktop app) ----
+
+/// The gate a [`SlowMount`] waits at.
+#[derive(Default)]
+struct Gate {
+    open: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+impl Gate {
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+/// A slow network share: the file system, but asking about a file (`file_size`, `read_range`)
+/// waits until the test opens the gate. Asking on the thread that runs the commands fails at once,
+/// so a check that blocks the interface again fails the test instead of hanging it.
+struct SlowMount {
+    commands: std::thread::ThreadId,
+    gate: std::sync::Arc<Gate>,
+    asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SlowMount {
+    fn wait(&self, path: &str) {
+        assert_ne!(std::thread::current().id(), self.commands, "{path} was asked about on the thread running the commands");
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let open = self.gate.open.lock().unwrap();
+        // bounded, so a test that fails before releasing the gate leaves no thread waiting forever
+        drop(self.gate.opened.wait_timeout_while(open, std::time::Duration::from_secs(30), |open| !*open).unwrap());
+    }
+}
+
+impl crate::Services for SlowMount {
+    fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        crate::FsServices.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        crate::FsServices.write_file(path, data)
+    }
+    fn file_size(&self, path: &str) -> std::io::Result<u64> {
+        self.wait(path);
+        crate::FsServices.file_size(path)
+    }
+    fn read_range(&self, path: &str, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        self.wait(path);
+        crate::FsServices.read_range(path, offset, len)
+    }
+}
+
+/// A session on a [`SlowMount`] with the background check on, its gate, and how many times the
+/// mount was asked about a file.
+fn slow_session() -> (Session, std::sync::Arc<Gate>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let gate = std::sync::Arc::<Gate>::default();
+    let asked = std::sync::Arc::<std::sync::atomic::AtomicUsize>::default();
+    let mount = SlowMount { commands: std::thread::current().id(), gate: gate.clone(), asked: asked.clone() };
+    let mut s = Session { services: std::sync::Arc::new(mount), ..Session::default() };
+    s.media_check.background = true;
+    (s, gate, asked)
+}
+
+/// A session that opens projects with the background check on.
+fn background_session() -> Session {
+    let mut s = Session::default();
+    s.media_check.background = true;
+    s
+}
+
+/// Poll until the background check is applied (or dropped). Fails after 10 s instead of hanging.
+pub(crate) fn settle(s: &mut Session) {
+    let start = std::time::Instant::now();
+    while s.media_check_running() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "the missing-media check never finished");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.poll_media_check();
+    }
+}
+
+fn toasts(s: &mut Session) -> Vec<String> {
+    s.drain_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            crate::Event::Toast { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A saved project with every kind of media the check tells apart: a file that is there, one that
+/// is missing, one made offline, one whose proxy is missing, and a generator. Returns its path.
+fn mixed_project(root: &std::path::Path) -> String {
+    use filmcraft_media::MediaSource as _;
+    let media = root.join("Media");
+    std::fs::create_dir_all(&media).unwrap();
+    let files: Vec<std::path::PathBuf> = ["here", "gone", "offline", "proxied"].iter().map(|n| media.join(format!("{n}.mov"))).collect();
+    for f in &files {
+        make_movie(f, DemoScene::Aurora, W, H, 12);
+    }
+    let refs: Vec<&std::path::Path> = files.iter().map(|f| f.as_path()).collect();
+    let (mut s, items, _) = session_with(&refs);
+    let rate = FrameRate::FPS_24;
+    let bars = filmcraft_media::generators::GeneratorSource::new(filmcraft_media::Generator::BarsAndTone, 32, 32, rate, rate.tick_of(24));
+    let p = std::sync::Arc::make_mut(&mut s.project);
+    p.item_mut(items[2]).unwrap().as_media_mut().unwrap().offline = true;
+    p.item_mut(items[3]).unwrap().as_media_mut().unwrap().proxy =
+        Some(filmcraft_project::MediaRef::File { path: media.join("proxied-proxy.mov").to_string_lossy().into_owned() });
+    p.add_item(
+        "bars",
+        filmcraft_project::Label::Iris,
+        filmcraft_project::ItemKind::Media(Box::new(filmcraft_project::MediaClip {
+            media: filmcraft_project::MediaRef::Generator(filmcraft_media::Generator::BarsAndTone),
+            info: bars.info().clone(),
+            interpret: Default::default(),
+            mark_in: None,
+            mark_out: None,
+            markers: vec![],
+            offline: false,
+            proxy: None,
+            identity: None,
+        })),
+        None,
+    );
+    let proj = root.join("Project");
+    std::fs::create_dir_all(&proj).unwrap();
+    let path = proj.join("p.fcproj").to_string_lossy().into_owned();
+    s.execute("file.save", json!({"path": path})).unwrap();
+    std::fs::remove_file(&files[1]).unwrap();
+    path
+}
+
+#[test]
+fn a_background_check_ends_as_the_check_on_the_spot() {
+    let root = tmp_dir("relink-background-equal");
+    let path = mixed_project(&root);
+    let mut now = Session::default();
+    let r = now.execute("file.open", json!({"path": path})).unwrap();
+    assert!(r["missingMedia"].as_u64().is_some_and(|n| n > 0), "{r}");
+    let list = now.execute("media.findMissing", json!({})).unwrap()["missing"].clone();
+    let statuses: std::collections::BTreeSet<&str> = list.as_array().unwrap().iter().filter_map(|m| m["status"].as_str()).collect();
+    assert_eq!(statuses, ["missing", "offline", "proxyMissing"].into(), "setup: the project has every kind: {list}");
+    assert!(now.offline.prompt);
+
+    let mut later = background_session();
+    let r = later.execute("file.open", json!({"path": path})).unwrap();
+    assert!(r["missingMedia"].is_null(), "a running check is not reported as nothing missing: {r}");
+    assert_eq!(r["missingMediaCheck"], crate::relink::CHECK_RUNNING);
+    settle(&mut later);
+    assert_eq!(later.offline, now.offline);
+    assert_eq!(toasts(&mut later), toasts(&mut now));
+    assert_eq!(later.execute("media.findMissing", json!({})).unwrap()["missing"], list);
+
+    // the worker's answers, taken as the scan's, give the scan's list
+    let probes = crate::relink::probe(&now.project, &now.media, &*now.services);
+    let answered = crate::relink::scan_items(now.project.items.values(), |path| probes[path]);
+    assert_eq!(answered, crate::relink::scan(&now.project, &now.media, &*now.services));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn opening_on_a_slow_share_never_waits_for_the_media_check() {
+    let root = tmp_dir("relink-background-slow");
+    let (path, items) = saved_project(&root);
+    std::fs::remove_file(root.join("Media/b.mov")).unwrap();
+    let (mut s, gate, asked) = slow_session();
+    // the slow mount fails any file question on this thread, so returning at all shows none was asked here
+    let r = s.execute("file.open", json!({"path": path})).unwrap();
+    assert!(r["missingMedia"].is_null(), "{r}");
+    assert!(s.media_check_running());
+    s.poll_media_check();
+    assert!(!s.offline.prompt, "nothing is known while the share has not answered");
+    assert!(s.offline.missing.is_empty());
+
+    gate.release();
+    settle(&mut s);
+    assert!(asked.load(std::sync::atomic::Ordering::SeqCst) > 0, "the files were asked about on the worker");
+    assert!(s.offline.prompt, "the Link Media dialog is requested once the check is in");
+    assert_eq!(s.offline.missing, vec![items[1]]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_check_of_a_replaced_project_is_dropped() {
+    let root = tmp_dir("relink-background-stale");
+    let (path, _) = saved_project(&root);
+    std::fs::remove_file(root.join("Media/b.mov")).unwrap();
+    let (mut s, gate, _) = slow_session();
+    s.execute("file.open", json!({"path": path})).unwrap();
+    s.execute("file.newProject", json!({"name": "Other"})).unwrap();
+    toasts(&mut s);
+    gate.release();
+    settle(&mut s);
+    assert_eq!(s.offline, Default::default(), "the new project takes nothing from the old one's check");
+    assert!(toasts(&mut s).is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_check_applied_after_an_edit_describes_the_project_as_it_is() {
+    let root = tmp_dir("relink-background-changed");
+    let (path, items) = saved_project(&root);
+    std::fs::remove_dir_all(root.join("Media")).unwrap();
+    let delete = |s: &mut Session| {
+        s.state.project_selection = vec![items[0]];
+        s.execute("project.delete", json!({"items": [items[0].0]})).unwrap();
+    };
+    let mut now = open(&path);
+    delete(&mut now);
+
+    let (mut s, gate, _) = slow_session();
+    s.execute("file.open", json!({"path": path})).unwrap();
+    // deleted while the open's check still waits for the share
+    delete(&mut s);
+    gate.release();
+    settle(&mut s);
+    assert!(!s.offline.missing.contains(&items[0]));
+    assert!(s.offline.missing.contains(&items[1]));
+    assert_eq!(s.offline, now.offline, "the open's question survives the check the delete started");
+    let _ = std::fs::remove_dir_all(&root);
+}
