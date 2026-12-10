@@ -4,7 +4,7 @@ use filmcraft_interchange::Imported;
 use filmcraft_project::{BinId, ItemId, MediaRef, Project};
 use serde_json::{Value, json};
 
-use crate::relink::Missing;
+use crate::relink::Checked;
 use crate::{EngineError, MediaPool, Result, Services, Session};
 
 /// The `format` of an import report ([`import`]).
@@ -68,17 +68,18 @@ pub(crate) fn is_report(report: &Value) -> bool {
 }
 
 /// Fill a project import's report with the missing media among its items, from the project's
-/// missing list (`None`: the check is still running in the background, so `missingMedia` is null
-/// and `missingMediaCheck` says so, rather than reporting nothing missing).
-pub(crate) fn report_missing(report: &mut Value, missing: Option<&[Missing]>) {
-    match missing {
-        Some(list) => {
+/// missing list. While the check runs in the background (or when it could not start),
+/// `missingMedia` is null and `missingMediaCheck` says `running` or `failed`, rather than
+/// reporting nothing missing.
+pub(crate) fn report_missing(report: &mut Value, missing: &Checked) {
+    match (missing.list(), missing.note()) {
+        (Some(list), _) => {
             let items: Vec<u64> = report["items"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
             report["missingMedia"] = json!(list.iter().filter(|m| items.contains(&m.item)).collect::<Vec<_>>());
         }
-        None => {
+        (None, note) => {
             report["missingMedia"] = Value::Null;
-            report["missingMediaCheck"] = json!(crate::relink::CHECK_RUNNING);
+            report["missingMediaCheck"] = json!(note);
         }
     }
 }

@@ -1273,7 +1273,7 @@ fn import_paths(
     let missing = crate::relink::refresh_imported(s);
     if let Some(documents) = out.get_mut("documents").and_then(Value::as_array_mut) {
         for report in documents.iter_mut().filter(|r| crate::project_import::is_report(r)) {
-            crate::project_import::report_missing(report, missing.as_deref());
+            crate::project_import::report_missing(report, &missing);
         }
     }
     Ok(out)
@@ -5660,8 +5660,8 @@ fn open_project(s: &mut Session, path: &str, discard: bool) -> Result<Value> {
         s.toast(format!("Upgraded project from schema v{from} to v{}; the original is kept as a backup when you save", filmcraft_format::SCHEMA_VERSION));
     }
     let missing = crate::relink::on_open(s);
-    let mut out = json!({"path": path, "schemaVersion": from, "migrated": migrated, "missingMedia": missing, "snapshot": snapshot});
-    mark_media_check(&mut out, missing);
+    let mut out = json!({"path": path, "schemaVersion": from, "migrated": migrated, "missingMedia": missing.list().map(<[_]>::len), "snapshot": snapshot});
+    mark_media_check(&mut out, &missing);
     Ok(out)
 }
 
@@ -5698,16 +5698,16 @@ fn recover(s: &mut Session, id: Option<&str>) -> Result<Value> {
     })?;
     per.candidates.remove(idx);
     s.toast(format!("Recovered unsaved changes to {} from {saved_at}", c.meta.project_name));
-    let mut out = json!({"id": c.id, "name": c.meta.project_name, "path": c.meta.project_path, "savedAt": saved_at, "revision": c.meta.revision, "missingMedia": missing});
-    mark_media_check(&mut out, missing);
+    let mut out = json!({"id": c.id, "name": c.meta.project_name, "path": c.meta.project_path, "savedAt": saved_at, "revision": c.meta.revision, "missingMedia": missing.list().map(<[_]>::len)});
+    mark_media_check(&mut out, &missing);
     Ok(out)
 }
 
-/// An open's result while its missing-media check runs in the background: `missingMedia` is
-/// null (not a count of 0) and `missingMediaCheck` says the check is running.
-fn mark_media_check(out: &mut Value, missing: Option<usize>) {
-    if missing.is_none() {
-        out["missingMediaCheck"] = json!(crate::relink::CHECK_RUNNING);
+/// An open's result while its missing-media check runs in the background (or could not start):
+/// `missingMedia` is null (not a count of 0) and `missingMediaCheck` says `running` or `failed`.
+fn mark_media_check(out: &mut Value, missing: &crate::relink::Checked) {
+    if let Some(note) = missing.note() {
+        out["missingMediaCheck"] = json!(note);
     }
 }
 

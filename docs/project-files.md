@@ -55,7 +55,8 @@ Use `file.import {paths: ["source.fcproj"], bin?}` through automation or
 The result lists new timeline IDs in `sequences`. Each native-project entry under
 `documents` includes `path`, `items`, `sequences`, and `missingMedia`. In the desktop app the
 missing-media check runs in the background (see Offline media): there `missingMedia` can be `null`
-with `missingMediaCheck: "running"`, which means not yet known, not none missing.
+with `missingMediaCheck: "running"`, which means not yet known, not none missing, or
+`"failed"`, which means the check could not start (an error notice says so).
 
 ### Schema history
 
@@ -472,19 +473,24 @@ have no identity, so relinking them skips the fingerprint check.
   They render the **offline slate** (`crates/render/src/offline.rs`, our own design: a red striped
   field, a warning triangle, "MEDIA NOT FOUND", the file name and a hint), their audio is silent,
   and the app opens the **Link Media** dialog. `file.open` and `file.recover` return `missingMedia`
-  (how many items are missing or offline).
+  (how many items are missing, offline, or missing only their proxy).
 - **The check in the background.** The desktop app runs that check, and the one after an import
-  (`file.import`), on a worker thread (`relink::MediaCheck::background`), so a project whose media
-  sits on a slow network share opens without waiting for it. Until the check is done, `file.open`
-  and `file.recover` return `missingMedia: null` and `missingMediaCheck: "running"` (a project
-  import's `documents` entry likewise), and the Link Media dialog and the "missing" notices come
-  when it is: the window looks every pass, and the next command sent over the control channel
-  applies it first, so `media.findMissing` or `media.status` then see the result. A check is
-  dropped when another project is opened before it is done. The CLI, `mcp --headless` and the web
-  app check on the spot, as before. `media.linkMedia` and `media.findMissing` always check on the spot,
-  and a running background check gives way to them (its notices and dialog then use their list). If
-  the check cannot finish, the missing list stays as it was and an error notice says the media files
-  could not be checked.
+  (`file.import`), on a worker thread (`relink::MediaCheck::background`), so the missing-media check
+  no longer holds up the window when media sits on a slow network share. Other file checks on open
+  (resolving saved media paths, migrating old stills) still run on the spot. Until the check is
+  done, `file.open` and `file.recover` return `missingMedia: null` and `missingMediaCheck: "running"`
+  (a project import's `documents` entry likewise), and the Link Media dialog and the "missing"
+  notices come when it is: the window looks every pass, and the next command sent over the control
+  channel applies a check that has finished (a command never waits for one still running).
+  `media.status` asks about each file itself. A check is dropped when another project is opened
+  before it is done. The CLI, `mcp --headless` and the web app check on the spot, as before.
+  `media.findMissing`, `media.linkMedia` and the commands that act on the missing list
+  (`media.relink`, `media.replaceFootage`, `media.autoRelink`, `media.offlineAll`) check on the spot
+  when a background check is still running, and it gives way to them (its notices and dialog then
+  use their list). If the check could not start, the results say `missingMediaCheck: "failed"`; if
+  it cannot finish, the missing list stays as it was. Either way an error notice says the media
+  files could not be checked. When media comes back, the monitors are refreshed so no picture
+  cached with the offline slate stays on screen.
 - **Make Offline** (`media.makeOffline {items?, deleteFiles?}`) sets `MediaClip::offline`. The clip
   then shows "MEDIA SET OFFLINE" even though the file exists, until it is linked again. Files are
   deleted only with `deleteFiles: true`.

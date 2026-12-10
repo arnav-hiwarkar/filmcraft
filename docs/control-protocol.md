@@ -162,8 +162,10 @@ proxies (`media.createProxies`, `media.attachProxies`, `media.toggleProxies`, `p
 
 In the desktop app, `file.open`, `file.recover` and a project import through `file.import` return
 before their missing-media check is done: `missingMedia` is `null` and `missingMediaCheck` is
-`"running"` (not yet known, not none missing). The next command applies the finished check first;
-`media.findMissing` gives the list on the spot. See Offline media in [project-files.md](project-files.md).
+`"running"` (not yet known, not none missing), or `"failed"` when the check could not start. The
+next command applies a check that has finished first; `media.findMissing` gives the list on the spot,
+and the commands that act on the missing list (`media.relink`, `media.autoRelink`,
+`media.offlineAll`) check on the spot while a check is running. See Offline media in [project-files.md](project-files.md).
 
 **Moving clips**: `timeline.move {moves: [{clip, track, time}], insert?, linked?, captions?}` → `{moved: [clip ids]}`.
 `time` is ticks or a time object at the sequence rate (`{"seconds": 2}`, `{"frame": 48}`, `{"timecode": "00:00:02:00"}`),

@@ -978,7 +978,7 @@ fn a_background_check_ends_as_the_check_on_the_spot() {
     let mut later = background_session();
     let r = later.execute("file.open", json!({"path": path})).unwrap();
     assert!(r["missingMedia"].is_null(), "a running check is not reported as nothing missing: {r}");
-    assert_eq!(r["missingMediaCheck"], crate::relink::CHECK_RUNNING);
+    assert_eq!(r["missingMediaCheck"], "running");
     settle(&mut later);
     assert_eq!(later.offline, now.offline);
     assert_eq!(toasts(&mut later), toasts(&mut now));
@@ -1160,10 +1160,38 @@ fn a_reimport_before_the_open_check_lands_drops_the_cached_slate() {
 
     make_movie(&a, DemoScene::Aurora, W, H, 12);
     s.execute("file.import", json!({"paths": [a.to_string_lossy()]})).unwrap();
+    // a view renders after the import, before the check lands: what it caches is keyed to this revision
+    frame_rgba(&mut s, 3, 1.0);
+    let imported = s.revision;
     latch.release();
     settle(&mut s);
     assert!(!s.offline.missing.contains(&items[0]));
+    assert!(s.revision > imported, "media coming back moves the view on, so no picture cached before it is reused");
     assert_eq!(frame_rgba(&mut s, 3, 1.0), online, "the monitors show the file again, not the cached slate");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn offline_all_while_the_check_runs_acts_on_every_missing_file() {
+    let root = tmp_dir("relink-background-offline-all");
+    let (path, items) = saved_project(&root);
+    std::fs::remove_dir_all(root.join("Media")).unwrap();
+    let (mut s, latch, asked) = slow_session_with(None, true);
+    s.execute("file.open", json!({"path": path})).unwrap();
+    // the open's worker is held at the share: nothing is listed yet
+    wait_asked(&asked, 1);
+    assert!(s.offline.missing.is_empty(), "setup: the open's check has not landed");
+
+    let r = s.execute("media.offlineAll", json!({})).unwrap();
+    assert!(!s.media_check_running(), "the command takes over the open's check");
+    for item in &items {
+        assert!(s.project.item(*item).unwrap().as_media().unwrap().offline, "{item:?} is made offline: {r}");
+        assert!(r["offline"].as_array().unwrap().contains(&json!(item.0)), "{r}");
+    }
+    assert!(!s.offline.prompt);
+    latch.release();
+    settle(&mut s);
+    assert!(!s.offline.prompt, "the open's question does not come back after Offline All");
     let _ = std::fs::remove_dir_all(&root);
 }
 

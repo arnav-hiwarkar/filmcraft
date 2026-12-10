@@ -156,13 +156,23 @@ pub(crate) fn scan_items<'a>(items: impl IntoIterator<Item = &'a filmcraft_proje
 /// its questions earlier: it is stopped, and what it still had to do is done with this list, so
 /// no later poll puts its older answers back.
 pub fn refresh(s: &mut Session) -> Vec<Missing> {
-    let pending = s.media_check.pending.take().filter(|p| p.epoch == s.document_epoch);
+    let pending = s.media_check.pending.take();
+    let then = pending.and_then(|p| s.media_check.retire(p, s.document_epoch));
     let list = scan(&s.project, &s.media, &*s.services);
     remember(s, &list);
-    if let Some(pending) = pending {
-        finish(s, &list, pending.then);
+    if let Some(then) = then {
+        finish(s, &list, then);
     }
     list
+}
+
+/// Before a command that acts on [`OfflineState::missing`]: a background check still running
+/// takes over on the spot ([`refresh`]), so the command never acts on a list the check has not
+/// filled in yet. These are explicit actions, like Link Media, so the scan runs where they do.
+fn take_over_check(s: &mut Session) {
+    if s.media_check.pending.is_some() {
+        refresh(s);
+    }
 }
 
 fn remember(s: &mut Session, list: &[Missing]) {
@@ -198,6 +208,31 @@ pub struct MediaCheck {
     /// build has no threads and always does.
     pub background: bool,
     pending: Option<Pending>,
+    /// A replaced check whose worker was still running (stopped, but maybe inside a slow file
+    /// call). At most one is kept: while it runs, a further replacement waits ([`Pending::owed`]),
+    /// so a stalled share never collects one worker per edit.
+    superseded: Option<JoinHandle<Option<Probes>>>,
+}
+
+impl MediaCheck {
+    /// Whether the one replaced worker allowed is still running.
+    fn superseded_busy(&mut self) -> bool {
+        if self.superseded.as_ref().is_some_and(JoinHandle::is_finished) {
+            self.superseded = None;
+        }
+        self.superseded.is_some()
+    }
+
+    /// Let go of `pending`, stopping its worker; a still-running worker is kept as the one
+    /// superseded check when that slot is free, else detached. Returns the work it still had to
+    /// do when it was a check of document `epoch`.
+    fn retire(&mut self, pending: Pending, epoch: u64) -> Option<Then> {
+        let Pending { epoch: was, worker, then, .. } = pending;
+        if !worker.is_finished() && !self.superseded_busy() {
+            self.superseded = Some(worker);
+        }
+        (was == epoch).then_some(then)
+    }
 }
 
 /// A check running on a worker thread.
@@ -207,11 +242,21 @@ struct Pending {
     worker: JoinHandle<Option<Probes>>,
     then: Then,
     /// Stops the worker when the check is dropped (replaced, superseded or of another document).
-    _stop: StopOnDrop,
+    stop: StopOnDrop,
+    /// A newer check was asked for while the one superseded worker allowed still ran: this
+    /// worker is stopped and its answers are not used; once it ends, a check of the project as it
+    /// is then starts with `then`.
+    owed: bool,
 }
 
 /// Sets its flag when dropped.
 struct StopOnDrop(Arc<AtomicBool>);
+
+impl StopOnDrop {
+    fn stop(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
@@ -227,42 +272,88 @@ struct Then {
     /// Items missing before the check: each one that came back drops the slate the media pool
     /// cached for it, so the monitors show the file again.
     was_missing: BTreeSet<ItemId>,
+    /// Files were imported: every item the media pool holds an offline record for when the check
+    /// is applied counts as missing before it too (a view may have cached its slate before any
+    /// check listed it, or while the check ran).
+    imported: bool,
 }
 
 impl Then {
     fn merge(&mut self, other: Then) {
         self.opened |= other.opened;
+        self.imported |= other.imported;
         self.was_missing.extend(other.was_missing);
     }
 }
 
-/// Rescan and do `then`'s work. Returns the list, or `None` when the check runs on a worker
-/// thread and is applied later ([`MediaCheck::background`]).
-fn check(s: &mut Session, mut then: Then) -> Option<Vec<Missing>> {
+/// How a missing-media check asked for went.
+pub(crate) enum Checked {
+    /// Done on the spot: the list.
+    Done(Vec<Missing>),
+    /// Running on a worker thread; applied later ([`Session::poll_media_check`]).
+    Running,
+    /// Could not be started (no worker thread); the user was told.
+    Failed,
+}
+
+impl Checked {
+    pub(crate) fn list(&self) -> Option<&[Missing]> {
+        match self {
+            Checked::Done(list) => Some(list.as_slice()),
+            Checked::Running | Checked::Failed => None,
+        }
+    }
+
+    /// What results say in `missingMediaCheck` beside a `missingMedia` of `null` (None: done).
+    pub(crate) fn note(&self) -> Option<&'static str> {
+        match self {
+            Checked::Done(_) => None,
+            Checked::Running => Some("running"),
+            Checked::Failed => Some("failed"),
+        }
+    }
+}
+
+/// Rescan and do `then`'s work, on the spot or ([`MediaCheck::background`]) on a worker thread.
+fn check(s: &mut Session, mut then: Then) -> Checked {
     if !s.media_check.background || cfg!(target_arch = "wasm32") {
         let list = refresh(s);
         finish(s, &list, then);
-        return Some(list);
+        return Checked::Done(list);
     }
     // A check still running for this document is replaced, but what it still had to do is not
     // dropped: an open's question must survive the import that follows it.
-    if let Some(old) = s.media_check.pending.take()
-        && old.epoch == s.document_epoch
-    {
-        then.merge(old.then);
+    if let Some(mut old) = s.media_check.pending.take() {
+        if old.epoch == s.document_epoch && !old.worker.is_finished() && s.media_check.superseded_busy() {
+            // a replaced worker still runs: this one stops too, and the new check waits for it
+            old.then.merge(then);
+            old.stop.stop();
+            old.owed = true;
+            s.media_check.pending = Some(old);
+            return Checked::Running;
+        }
+        if let Some(old_then) = s.media_check.retire(old, s.document_epoch) {
+            then.merge(old_then);
+        }
     }
-    start(s, then);
-    None
+    if start(s, then) { Checked::Running } else { Checked::Failed }
 }
 
-/// Start a worker that checks the current project, `then` to be done once it is applied.
-fn start(s: &mut Session, then: Then) {
+/// Start a worker that checks the current project, `then` to be done once it is applied. False
+/// (and the user told) when no worker thread could be started.
+fn start(s: &mut Session, then: Then) -> bool {
     let stop = Arc::new(AtomicBool::new(false));
     let (project, pool, services, flag) = (s.project.clone(), s.media.clone(), s.services.clone(), stop.clone());
     match std::thread::Builder::new().name("missing-media".into()).spawn(move || probe(&project, &pool, &*services, &flag)) {
-        Ok(worker) => s.media_check.pending = Some(Pending { epoch: s.document_epoch, worker, then, _stop: StopOnDrop(stop) }),
+        Ok(worker) => {
+            s.media_check.pending = Some(Pending { epoch: s.document_epoch, worker, then, stop: StopOnDrop(stop), owed: false });
+            true
+        }
         // never on this thread instead: it may be the interface's, and the share may be slow
-        Err(e) => not_checked(s, &e.to_string()),
+        Err(e) => {
+            not_checked(s, &e.to_string());
+            false
+        }
     }
 }
 
@@ -273,13 +364,23 @@ fn not_checked(s: &mut Session, why: &str) {
     s.error_toast("media.findMissing", "Media files could not be checked; File > Link Media… checks them again");
 }
 
-/// The work a check leaves after [`remember`]ing its list.
+/// The work a check leaves after [`remember`]ing its list. Items that came back are worked out
+/// now, not when the check began: their sources (and cached slates) are dropped, and the view is
+/// refreshed ([`Session::bump_view`]) so no frame cached under the current revision shows the slate.
 fn finish(s: &mut Session, list: &[Missing], then: Then) {
     if then.opened {
         say_missing(s, list);
     }
-    for item in then.was_missing.iter().filter(|i| !s.offline.missing.contains(i)) {
+    let mut back = then.was_missing;
+    if then.imported {
+        back.extend(s.project.items.keys().copied().filter(|i| s.media.offline_status(*i).is_some()));
+    }
+    back.retain(|i| !s.offline.missing.contains(i));
+    for item in &back {
         s.media.remove(*item);
+    }
+    if !back.is_empty() {
+        s.bump_view();
     }
 }
 
@@ -292,14 +393,22 @@ impl Session {
     /// document that has since been replaced is dropped; one whose worker panicked is dropped and
     /// the user told.
     pub fn poll_media_check(&mut self) {
+        self.media_check.superseded_busy();
+        // a check of another document is dropped before its worker is looked at: a stalled one
+        // is stopped and detached, and nothing keeps polling for it
+        if self.media_check.pending.as_ref().is_some_and(|p| p.epoch != self.document_epoch) {
+            self.media_check.pending = None;
+            return;
+        }
         if !self.media_check.pending.as_ref().is_some_and(|p| p.worker.is_finished()) {
             return;
         }
-        let Some(pending) = self.media_check.pending.take() else { return };
-        if pending.epoch != self.document_epoch {
+        let Some(Pending { worker, then, owed, .. }) = self.media_check.pending.take() else { return };
+        if owed {
+            // its answers predate what was asked for since: check the project as it is now
+            start(self, then);
             return;
         }
-        let Pending { worker, then, .. } = pending;
         // `Err` is a panic on the worker; `None` a stop, which a pending check never gets
         let Ok(Some(probes)) = worker.join() else {
             not_checked(self, "the worker thread stopped");
@@ -322,22 +431,15 @@ impl Session {
 
     /// Whether a background missing-media check is still to be applied ([`Session::poll_media_check`]).
     pub fn media_check_running(&self) -> bool {
-        self.media_check.pending.is_some()
+        self.media_check.pending.as_ref().is_some_and(|p| p.epoch == self.document_epoch)
     }
 }
 
-/// The value results carry beside a `missingMedia` of `null`: the check is still running.
-pub(crate) const CHECK_RUNNING: &str = "running";
-
 /// After an import: rescan, and drop the slate of every item that came back (listed missing, or
-/// with an offline record in the media pool). `None` while the
-/// check runs in the background.
-pub(crate) fn refresh_imported(s: &mut Session) -> Option<Vec<Missing>> {
-    let mut was_missing: BTreeSet<ItemId> = s.offline.missing.iter().copied().collect();
-    // A view may have cached an item's slate before any check listed it (a background check not
-    // yet applied): the pool's own offline records count too.
-    was_missing.extend(s.project.items.keys().copied().filter(|i| s.media.offline_status(*i).is_some()));
-    check(s, Then { was_missing, ..Then::default() })
+/// with an offline record in the media pool when the check is applied).
+pub(crate) fn refresh_imported(s: &mut Session) -> Checked {
+    let was_missing: BTreeSet<ItemId> = s.offline.missing.iter().copied().collect();
+    check(s, Then { was_missing, imported: true, ..Then::default() })
 }
 
 /// Rescan after a change that may have made items missing or brought them back (in the
@@ -643,6 +745,7 @@ fn others(s: &Session, skip: ItemId, old: &str, new: &str, o: &MatchOptions) -> 
 
 /// `media.relink`: link `item` to `path` (checked unless `force`), then the others.
 pub fn relink(s: &mut Session, p: &Value) -> Result<Value> {
+    take_over_check(s);
     let item = u64_p(p, "item").map(ItemId).ok_or_else(|| bad("media.relink", "need `item`"))?;
     let path = str_p(p, "path").ok_or_else(|| bad("media.relink", "need `path`"))?.to_string();
     let force = bool_p(p, "force").unwrap_or(false);
@@ -682,6 +785,7 @@ pub fn relink(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `media.autoRelink`: `{from, to}` remaps a folder prefix; `{folder}` searches a folder tree.
 pub fn auto_relink(s: &mut Session, p: &Value) -> Result<Value> {
+    take_over_check(s);
     let o = MatchOptions::from_params(p);
     let missing: Vec<Missing> = scan(&s.project, &s.media, &*s.services).into_iter().filter(|m| m.status == "missing").collect();
     let mut plans = Vec::new();
@@ -1046,6 +1150,7 @@ pub fn commands() -> Vec<CommandSpec> {
 /// `media.offlineAll`: mark every missing item offline on purpose, so the project remembers the
 /// choice and reopening it does not ask again (as in Premiere). Relinking clears the mark.
 fn offline_all(s: &mut Session, _: &Value) -> Result<Value> {
+    take_over_check(s);
     let ids: Vec<ItemId> = s.offline.missing.iter().copied().filter(|i| s.project.item(*i).and_then(|it| it.as_media()).is_some_and(|m| !m.offline)).collect();
     if !ids.is_empty() {
         mark_offline(s, "Offline All", &ids)?;
@@ -1054,10 +1159,9 @@ fn offline_all(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"offline": s.offline.missing.iter().map(|i| i.0).collect::<Vec<_>>()}))
 }
 
-/// After a project opens: find missing files and ask for them. Returns how many items are missing
-/// or offline, or `None` while the check runs in the background.
-pub fn on_open(s: &mut Session) -> Option<usize> {
-    check(s, Then { opened: true, ..Then::default() }).map(|list| list.len())
+/// After a project opens: find missing files and ask for them.
+pub(crate) fn on_open(s: &mut Session) -> Checked {
+    check(s, Then { opened: true, ..Then::default() })
 }
 
 /// Tell the user about the missing media of a project just opened, and ask for it.

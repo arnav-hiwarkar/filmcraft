@@ -444,7 +444,7 @@ fn a_project_import_reports_a_running_media_check_then_lists_what_is_missing() {
     let report = later.execute("file.import", json!({"paths":[&source_path]})).unwrap();
     let document = &report["documents"][0];
     assert!(document["missingMedia"].is_null(), "{report}");
-    assert_eq!(document["missingMediaCheck"], crate::relink::CHECK_RUNNING);
+    assert_eq!(document["missingMediaCheck"], "running");
     crate::relink_tests::settle(&mut later);
     assert_eq!(later.offline.missing, vec![removed_item(&later)]);
     assert_eq!(later.offline, now.offline);
