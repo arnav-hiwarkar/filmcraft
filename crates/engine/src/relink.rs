@@ -110,8 +110,13 @@ pub fn scan(p: &Project, pool: &MediaPool, services: &dyn Services) -> Vec<Missi
     scan_items(p.items.values(), pool, services)
 }
 
+/// Whether the stored `path` names a file the media pool may open.
+fn file_exists(pool: &MediaPool, services: &dyn Services, path: &str) -> bool {
+    pool.follow(path).is_ok_and(|file| services.file_size(&file).is_ok())
+}
+
 pub(crate) fn scan_items<'a>(items: impl IntoIterator<Item = &'a filmcraft_project::ProjectItem>, pool: &MediaPool, services: &dyn Services) -> Vec<Missing> {
-    let exists = |path: &str| pool.follow(path).is_ok_and(|file| services.file_size(&file).is_ok());
+    let exists = |path: &str| file_exists(pool, services, path);
     let mut out = Vec::new();
     for it in items {
         let ItemKind::Media(m) = &it.kind else { continue };
@@ -341,13 +346,7 @@ fn needs_script_review(s: &Session, media: ItemId, identity: Option<MediaIdentit
 fn apply(s: &mut Session, plans: Vec<Plan>, align_timecode: bool, confirmed_item: Option<ItemId>, label: &str) -> Result<Vec<Value>> {
     // A Script take, like a sequence clip, refers to a Project item. Resolve all subclips
     // before changing any media so both direct and nested references are checked together.
-    let script_sources: Vec<_> = plans
-        .iter()
-        .map(|plan| {
-            let sources = script_users(s, plan.item);
-            (sources, plan.cand.identity)
-        })
-        .collect();
+    let script_sources: Vec<_> = plans.iter().map(|plan| (script_users(s, plan.item), plan.cand.identity)).collect();
     if plans.iter().zip(&script_sources).any(|(plan, (sources, identity))| {
         Some(plan.item) != confirmed_item
             && s.project.items.values().filter_map(|item| item.as_script()).any(|doc| doc.unverified_marked_takes(sources, *identity) > 0)
@@ -690,14 +689,14 @@ fn status_json(s: &Session, id: ItemId) -> Option<Value> {
     let status = match &path {
         None => "generated",
         Some(_) if m.offline => "offline",
-        Some(p) if s.media.follow(p).ok().is_none_or(|file| s.services.file_size(&file).is_err()) => "missing",
+        Some(p) if !file_exists(&s.media, &*s.services, p) => "missing",
         Some(_) => match s.media.offline_status(id) {
             Some(o) if o.reason == filmcraft_render::offline::OfflineReason::Unreadable => "unreadable",
             _ => "online",
         },
     };
     let proxy = match &m.proxy {
-        Some(MediaRef::File { path }) => json!({"path": path, "online": s.media.follow(path).is_ok_and(|file| s.services.file_size(&file).is_ok())}),
+        Some(MediaRef::File { path }) => json!({"path": path, "online": file_exists(&s.media, &*s.services, path)}),
         _ => Value::Null,
     };
     Some(json!({
