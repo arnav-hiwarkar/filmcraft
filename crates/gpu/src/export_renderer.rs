@@ -897,7 +897,7 @@ mod tests {
         let mut c = GpuCompositor::new(device, queue);
 
         // 1. All 65,536 raw f16 bit patterns in `accum` -> `resolve_export_rgba8`.
-        c.render_plan(&FramePlan::Layers { width: fw as usize, height: fh as usize, layers: Vec::new() }, None, true, false);
+        c.render_plan(&FramePlan::Layers { width: fw as usize, height: fh as usize, layers: Vec::new() }, None, true, false, crate::UploadPolicy::FrameLocal);
         let accum_tex = c.accum.as_ref().expect("accum allocated").0.clone();
         queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &accum_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -1101,5 +1101,36 @@ mod tests {
         for v in [0.0f32, 1.0, 0.5, 2.0, 1e-3, 65504.0, -1.0, -0.25] {
             assert!((f16_to_f32(f32_to_f16(v)) - v).abs() <= EPS * v.abs().max(1.0), "f16 {v}");
         }
+    }
+
+    #[test]
+    fn export_uploads_do_not_enter_the_monitor_cache() {
+        let Some(mut r) = ExportRenderer::new() else {
+            assert!(std::env::var_os("FILMCRAFT_REQUIRE_GPU").is_none(), "required GPU test could not initialize the export renderer");
+            eprintln!("SKIPPED (gpu export upload cache): no adapter");
+            return;
+        };
+        let (p, seq, sources) = project(false);
+        let opts = RenderOptions::default();
+        let t = Tick::ZERO;
+
+        for tick in [t, filmcraft_time::FrameRate::FPS_24.tick_of(1)] {
+            let before = r.compositor.uploaded_bytes;
+            r.render(&p, seq, tick, opts, &sources).expect("float export");
+            assert!(r.compositor.uploaded_bytes > before, "float export uploaded a frame");
+            assert!(r.compositor.uploads.is_empty(), "float export populated the monitor cache");
+
+            let before = r.compositor.uploaded_bytes;
+            r.render_rgba8(&p, seq, tick, opts, &sources).expect("RGBA8 export");
+            assert!(r.compositor.uploaded_bytes > before, "RGBA8 export uploaded a frame");
+            assert!(r.compositor.uploads.is_empty(), "RGBA8 export populated the monitor cache");
+        }
+
+        let plan = plan_frame(&p, seq, t, opts, r.caps(), &sources);
+        r.compositor.composite(&plan);
+        assert!(!r.compositor.uploads.is_empty(), "the monitor populated its cache");
+        let before = r.compositor.uploaded_bytes;
+        r.compositor.composite(&plan);
+        assert_eq!(r.compositor.uploaded_bytes, before, "the monitor reused its cached upload");
     }
 }
