@@ -481,7 +481,10 @@ have no identity, so relinking them skips the fingerprint check.
   when it is: the window looks every pass, and the next command sent over the control channel
   applies it first, so `media.findMissing` or `media.status` then see the result. A check is
   dropped when another project is opened before it is done. The CLI, `mcp --headless` and the web
-  app check on the spot, as before. `media.linkMedia` and `media.findMissing` always check on the spot.
+  app check on the spot, as before. `media.linkMedia` and `media.findMissing` always check on the spot,
+  and a running background check gives way to them (its notices and dialog then use their list). If
+  the check cannot finish, the missing list stays as it was and an error notice says the media files
+  could not be checked.
 - **Make Offline** (`media.makeOffline {items?, deleteFiles?}`) sets `MediaClip::offline`. The clip
   then shows "MEDIA SET OFFLINE" even though the file exists, until it is linked again. Files are
   deleted only with `deleteFiles: true`.
