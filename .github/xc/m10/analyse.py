@@ -113,6 +113,10 @@ def analyse_case(directory, case, ext):
             if any(None in side or len(set(side)) != len(clicks) for side in peaks):
                 row["issues"].append(f"{key}: did not hear every click on both channels")
                 continue
+            # a decoder may shift the whole stream (the no-roll control), never one channel
+            if peaks[0] != peaks[1]:
+                row["issues"].append(f"{key}: left and right hear a click on different samples")
+                continue
             # flat, per click: left offset then right offset
             row["offsets"][key] = [p - c for pl, pr, c in zip(*peaks, clicks) for p in (pl, pr)]
     return row
