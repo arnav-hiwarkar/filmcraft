@@ -25,6 +25,8 @@ jobs:
   windows-install-policy:
     timeout-minutes: 10
     name: Windows installation policy (no app build)
+    # Fork-only (D37): skipped while the development fork runs Linux-only CI.
+    if: vars.XC_LINUX_ONLY != '1'
     runs-on: windows-latest
     steps:
       - name: Harden runner
