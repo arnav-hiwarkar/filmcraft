@@ -252,7 +252,7 @@ series). Shape (the numbers are only an illustration; the field names match Effe
 ```json
 {"fps": 59.8, "frameMs": 16.7, "elapsedS": 2.0,
  "repaintRequests": {"total": 1210, "byCause": {"crates/ui-egui/src/app.rs:362": 240}, "otherCauses": 0},
- "uiPasses": 240, "passesPerS": 120.0, "viewerFrames": 48,
+ "uiPasses": 240, "discardedPasses": 0, "passesPerS": 120.0, "viewerFrames": 48,
  "passMs": {"samples": 240, "dropped": 0, "p50": 3.1, "p95": 5.4, "max": 9.0},
  "compositeMs": {"samples": 48, "dropped": 0, "p50": 1.2, "p95": 2.0, "max": 2.4}}
 ```
@@ -263,7 +263,7 @@ series). Shape (the numbers are only an illustration; the field names match Effe
 - `uiPasses` / `passesPerS`: root UI passes whose logic began in the window, including passes egui discarded and ran
   again (`discardedPasses` of them; each held the UI thread, so each is timed); a hidden window's logic-only ticks are
   not passes, and the pass that handles the reset is not in the new window.
-- `viewerFrames`: distinct pictures (frame, revision) the Program monitor showed at the end of a counted, kept pass;
+- `viewerFrames`: distinct pictures (sequence or item, frame, revision) the Program monitor showed at the end of a counted, kept pass;
   a new preview size of the same picture is not a new frame.
 - `passMs`: wall time of each counted pass, from the beginning of the app's logic to the end of its drawing (not
   tessellation, GPU upload or present). `max` covers the whole window; nearest-rank `p50` / `p95` cover the kept

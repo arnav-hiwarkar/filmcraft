@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde_json::{Value, json};
 
-use crate::frames::FrameKey;
+use crate::frames::{FrameKey, Target};
 
 /// Distinct request causes kept; later new causes are counted under `otherCauses`.
 const MAX_CAUSES: usize = 128;
@@ -33,9 +33,9 @@ pub(crate) struct PerfProbe {
     passes: u64,
     discarded: u64,
     viewer_frames: u64,
-    /// The Program monitor's last picture as (frame, revision): a new preview size or draft
-    /// decode of the same picture is not a new frame.
-    last_picture: Option<(i64, u64)>,
+    /// The Program monitor's last picture as (target, frame, revision): a new preview size or
+    /// draft decode of the same picture is not a new frame, another sequence at the same frame is.
+    last_picture: Option<(Target, i64, u64)>,
     last_composite: Option<FrameKey>,
     pass_ms: Samples,
     composite_ms: Samples,
@@ -116,7 +116,7 @@ impl PerfProbe {
             self.tick_started = Some(web_time::Instant::now());
             return;
         }
-        let picture = picture.map(|k| (k.frame, k.revision));
+        let picture = picture.map(|k| (k.target, k.frame, k.revision));
         if picture.is_some() && picture != self.last_picture {
             self.viewer_frames += 1;
             self.last_picture = picture;
@@ -195,19 +195,20 @@ mod tests {
     fn a_discarded_pass_counts_and_is_timed() {
         let ctx = egui::Context::default();
         let mut probe = PerfProbe::default();
-        probe.begin_tick(&ctx);
         let mut first = true;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        // As the app does: its logic begins each pass; the first pass asks to be discarded.
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            probe.begin_tick(ui.ctx());
             if std::mem::take(&mut first) {
                 ui.ctx().request_discard("test");
-                std::thread::sleep(std::time::Duration::from_millis(20));
             }
             probe.end_pass(ui.ctx(), None, None);
-        });
+        })
+        .drop_without_applying_deltas();
         let v = probe.snapshot(1.0);
         assert_eq!(v["uiPasses"], 2, "{v}");
         assert_eq!(v["discardedPasses"], 1, "{v}");
-        assert!(v["passMs"]["max"].as_f64().unwrap() > v["passMs"]["p50"].as_f64().unwrap(), "the slow discarded pass sets the max: {v}");
+        assert_eq!(v["passMs"]["samples"], 2, "both passes are timed: {v}");
     }
 
     /// Past the kept samples the oldest go, but the maximum is of the whole window.
