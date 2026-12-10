@@ -7,8 +7,10 @@
 //! which every host runs first in a UI pass and alone in a hidden window's logic-only tick) from
 //! egui's own record ([`egui::Context::repaint_causes`]: every `request_repaint*` call since the
 //! previous pass began), so several requests one pass satisfies count as several requests and one
-//! pass. A pass counts, with its time, when its logic began inside the window and the pass was
-//! not discarded. The boundary is the app's root UI submission, not a frame the display showed.
+//! pass. Every root UI pass counts, with its time, when its logic began inside the window: a pass
+//! egui discards and runs again held the UI thread as long as any other, so a slow first pass is
+//! never hidden by a fast replay (the replay is timed from the end of the discarded one). The
+//! boundary is the app's root UI submission, not a frame the display showed.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -29,8 +31,11 @@ pub(crate) struct PerfProbe {
     by_cause: BTreeMap<String, u64>,
     other_causes: u64,
     passes: u64,
+    discarded: u64,
     viewer_frames: u64,
-    last_picture: Option<FrameKey>,
+    /// The Program monitor's last picture as (frame, revision): a new preview size or draft
+    /// decode of the same picture is not a new frame.
+    last_picture: Option<(i64, u64)>,
     last_composite: Option<FrameKey>,
     pass_ms: Samples,
     composite_ms: Samples,
@@ -96,15 +101,22 @@ impl PerfProbe {
     }
 
     /// A root UI pass ended with the Program monitor showing `picture` and the GPU's last
-    /// composite `composite` (its key and ms). Not counted when discarded or when its logic did
-    /// not begin in this window.
+    /// composite `composite` (its key and ms). Not counted when its logic did not begin in this
+    /// window. A pass egui will discard counts and is timed like any other (it held the UI thread),
+    /// but what it showed does not: the replay that follows is timed from here.
     pub(crate) fn end_pass(&mut self, ctx: &egui::Context, picture: Option<FrameKey>, composite: Option<(FrameKey, f32)>) {
-        if ctx.viewport_id() != egui::ViewportId::ROOT || ctx.will_discard() {
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
             return;
         }
         let Some(t0) = self.tick_started.take() else { return };
         self.passes += 1;
         self.pass_ms.push(t0.elapsed().as_secs_f32() * 1000.0);
+        if ctx.will_discard() {
+            self.discarded += 1;
+            self.tick_started = Some(web_time::Instant::now());
+            return;
+        }
+        let picture = picture.map(|k| (k.frame, k.revision));
         if picture.is_some() && picture != self.last_picture {
             self.viewer_frames += 1;
             self.last_picture = picture;
@@ -124,6 +136,7 @@ impl PerfProbe {
             "elapsedS": elapsed,
             "repaintRequests": {"total": self.requests, "byCause": self.by_cause, "otherCauses": self.other_causes},
             "uiPasses": self.passes,
+            "discardedPasses": self.discarded,
             "passesPerS": if elapsed > 0.0 { self.passes as f64 / elapsed } else { 0.0 },
             "viewerFrames": self.viewer_frames,
             "passMs": self.pass_ms.to_json(),
@@ -174,6 +187,27 @@ mod tests {
         assert_eq!(at("C:\\Users\\ci\\.cargo\\registry\\src\\x\\winit-1\\src\\lib.rs"), "winit-1/src/lib.rs:7");
         assert_eq!(at("/Users/someone/build/generated.rs"), "generated.rs:7");
         assert_eq!(at("crates/ui-egui/src/app/frame.rs"), "crates/ui-egui/src/app/frame.rs:7");
+    }
+
+    /// A pass egui discards and runs again counts as a pass of its own, with its own time, so a
+    /// slow first pass is not hidden behind a fast replay.
+    #[test]
+    fn a_discarded_pass_counts_and_is_timed() {
+        let ctx = egui::Context::default();
+        let mut probe = PerfProbe::default();
+        probe.begin_tick(&ctx);
+        let mut first = true;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if std::mem::take(&mut first) {
+                ui.ctx().request_discard("test");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            probe.end_pass(ui.ctx(), None, None);
+        });
+        let v = probe.snapshot(1.0);
+        assert_eq!(v["uiPasses"], 2, "{v}");
+        assert_eq!(v["discardedPasses"], 1, "{v}");
+        assert!(v["passMs"]["max"].as_f64().unwrap() > v["passMs"]["p50"].as_f64().unwrap(), "the slow discarded pass sets the max: {v}");
     }
 
     /// Past the kept samples the oldest go, but the maximum is of the whole window.

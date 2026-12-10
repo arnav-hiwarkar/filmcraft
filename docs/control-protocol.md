@@ -255,13 +255,15 @@ series). Shape (the numbers are only an illustration; the field names match Effe
 - `repaintRequests`: every repaint request of the main window, keyed by call site (`file:line`, plus the reason when
   one is given; a dependency's file as `<crate dir>/src/...`, any other absolute path as its file name), read at the
   beginning of the app's logic. Requests one pass satisfies each count. Call sites move between builds.
-- `uiPasses` / `passesPerS`: completed (not discarded) root UI passes whose logic began in the window; a hidden
-  window's logic-only ticks are not passes, and the pass that handles the reset is not in the new window.
-- `viewerFrames`: distinct pictures (frame, revision) the Program monitor showed at the end of a counted pass.
+- `uiPasses` / `passesPerS`: root UI passes whose logic began in the window, including passes egui discarded and ran
+  again (`discardedPasses` of them; each held the UI thread, so each is timed); a hidden window's logic-only ticks are
+  not passes, and the pass that handles the reset is not in the new window.
+- `viewerFrames`: distinct pictures (frame, revision) the Program monitor showed at the end of a counted, kept pass;
+  a new preview size of the same picture is not a new frame.
 - `passMs`: wall time of each counted pass, from the beginning of the app's logic to the end of its drawing (not
   tessellation, GPU upload or present). `max` covers the whole window; nearest-rank `p50` / `p95` cover the kept
   (most recent) samples; `samples` + `dropped` = `uiPasses`.
-- `compositeMs`: the GPU compositor's time for each new Program/Source composite seen at the end of a counted pass.
+- `compositeMs`: the GPU compositor's time for each new Program monitor composite seen at the end of a kept pass.
 
 The boundary is the app's root UI submission: no count here is a frame the display presented.
 
