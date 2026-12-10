@@ -30,10 +30,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use filmcraft_export::{ExportSettings, Format, GpuRendering};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_media::{FrameRequest, SharedSource};
 use filmcraft_project::{ItemId, Project, marked_end};
-use filmcraft_render::preview::{AudioSegment, Need, Segment, segment_at, video_segments};
+use filmcraft_render::preview::{AudioSegment, Need, RenderIdentity, Segment, audio_segments, segment_at, video_segments};
 use filmcraft_time::{FrameRate, Tick, TimeRange};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -86,8 +87,8 @@ type Memo = (Arc<Project>, ItemId, Arc<Vec<Segment>>);
 type AudioMemo = (Arc<Project>, ItemId, Arc<Vec<AudioSegment>>);
 
 /// Preview files of one project, plus memoized segments for the latest project snapshots.
-#[derive(Default)]
 pub struct PreviewStore {
+    identity: RenderIdentity,
     dir: RwLock<Option<PathBuf>>,
     /// Where unsaved projects' previews go (Settings ▸ Media Cache); None = the system temp dir.
     temp_root: RwLock<Option<PathBuf>>,
@@ -107,10 +108,6 @@ pub struct PreviewStore {
     pub live: Arc<filmcraft_render::mixer::LiveMix>,
 }
 
-fn video_name(hash: &str) -> String {
-    format!("{hash}.mov")
-}
-
 /// A rendered stretch of one segment: frames `off..off + len` counted from the segment start, in
 /// file `name`. A whole-segment preview has `off` 0 and `len` [`WHOLE`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,7 +121,7 @@ const WHOLE: i64 = i64::MAX;
 
 /// File name of the preview of frames `off..off + len` of a segment of `frames` frames.
 fn part_name(hash: &str, off: i64, len: i64, frames: i64) -> String {
-    if off == 0 && len >= frames { video_name(hash) } else { format!("{hash}-{off}-{len}.mov") }
+    if off == 0 && len >= frames { format!("{hash}.mov") } else { format!("{hash}-{off}-{len}.mov") }
 }
 
 /// `(hash, off, len)` of a video preview file name (`<hash>.mov` or `<hash>-<off>-<len>.mov`).
@@ -187,7 +184,30 @@ pub struct MixOutput {
     pub mixdown: Mixdown,
 }
 
+impl Default for PreviewStore {
+    fn default() -> Self {
+        let gpu = preview_export_settings(String::new(), None).gpu_rendering != GpuRendering::Off;
+        Self::with_identity(RenderIdentity::current(gpu))
+    }
+}
+
 impl PreviewStore {
+    pub(super) fn with_identity(identity: RenderIdentity) -> Self {
+        Self {
+            identity,
+            dir: Default::default(),
+            temp_root: Default::default(),
+            files: Default::default(),
+            video: Default::default(),
+            sources: Default::default(),
+            audio: Default::default(),
+            memo: Default::default(),
+            audio_memo: Default::default(),
+            generation: Default::default(),
+            live: Default::default(),
+        }
+    }
+
     /// A store using a fresh per-process temp folder (unsaved projects).
     pub fn temp() -> Self {
         let s = Self::default();
@@ -377,7 +397,7 @@ impl PreviewStore {
         if let Some((_, _, s)) = memo.iter().find(|(p, q, _)| Arc::ptr_eq(p, project) && *q == seq) {
             return s.clone();
         }
-        let segs = Arc::new(filmcraft_render::preview::audio_segments(project, seq));
+        let segs = Arc::new(audio_segments(project, seq, &self.identity));
         memo.push((project.clone(), seq, segs.clone()));
         if memo.len() > 4 {
             memo.remove(0);
@@ -478,7 +498,7 @@ impl PreviewStore {
         if let Some((_, _, s)) = memo.iter().find(|(p, q, _)| Arc::ptr_eq(p, project) && *q == seq) {
             return s.clone();
         }
-        let segs = Arc::new(video_segments(project, seq));
+        let segs = Arc::new(video_segments(project, seq, &self.identity));
         memo.push((project.clone(), seq, segs.clone()));
         if memo.len() > 4 {
             memo.remove(0);
@@ -631,6 +651,24 @@ struct Todo {
     len: i64,
 }
 
+fn preview_export_settings(path: String, range: Option<TimeRange>) -> ExportSettings {
+    ExportSettings {
+        format: Format::ProRes,
+        path,
+        range,
+        scale: 1.0,
+        include_audio: false,
+        quality: 90,
+        bitrate_kbps: 0,
+        // Captions stay live over previews and are not part of the preview hash.
+        burn_captions: false,
+        part_of_batch: true,
+        // previews stand in for the monitor picture: display-referred SDR
+        sdr: true,
+        ..Default::default()
+    }
+}
+
 /// Start rendering previews as a background job. `{"wait": true}` renders synchronously.
 ///
 /// The In/Out modes render only the frames between In and Out (a segment that extends past them
@@ -686,21 +724,8 @@ pub fn render(s: &mut Session, mode: RenderMode, p: &Value) -> Result<Value> {
             let name = part_name(&t.seg.hash, t.off, t.len, t.seg.frames);
             let part = dir.join(format!("{name}.part"));
             let first = t.seg.first_frame.saturating_add(t.off);
-            let settings = filmcraft_export::ExportSettings {
-                format: filmcraft_export::Format::ProRes,
-                path: part.to_string_lossy().to_string(),
-                range: Some(TimeRange::from_bounds(rate.tick_of(first), rate.tick_of(first.saturating_add(t.len)))),
-                scale: 1.0,
-                include_audio: false,
-                quality: 90,
-                bitrate_kbps: 0,
-                // Captions stay live over previews and are not part of the preview hash.
-                burn_captions: false,
-                part_of_batch: true,
-                // previews stand in for the monitor picture: display-referred SDR
-                sdr: true,
-                ..Default::default()
-            };
+            let range = TimeRange::from_bounds(rate.tick_of(first), rate.tick_of(first.saturating_add(t.len)));
+            let settings = preview_export_settings(part.to_string_lossy().into_owned(), Some(range));
             match filmcraft_export::export(&project, seq, &settings, &provider, &prog) {
                 Ok(r) => {
                     bytes += r.bytes;
