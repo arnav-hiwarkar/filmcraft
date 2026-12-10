@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, xc/base]
   pull_request:
+    # Fork only (D47): a pull request into xc/base runs xc-quick.yml instead; the push that merges it runs this.
+    branches-ignore: [xc/base]
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
 

@@ -1,0 +1,39 @@
+name: xc-quick
+
+# Fork only (D47): the one check a pull request into the fork trunk xc/base runs. The fork gate
+# selects the tests the change reaches (select-tests), then one Linux leg restores the rolling cache
+# ci.yml saves on every push to xc/base and runs `cargo xtask ci --lint` (fmt, clippy -D warnings,
+# ...) and `cargo xtask ci --tests`. ci.yml, house-rules and packaging lint skip pull requests into
+# xc/base and run on the push that merges them.
+on:
+  pull_request:
+    branches: [xc/base]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xc-quick-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quick:
+    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/gate.yml@xc/base
+    with:
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      timeout-minutes: 60
+      select-tests: ${{ github.event_name == 'pull_request' }}
+      command: cargo xtask ci --lint && cargo xtask ci --tests
+      # The same cache inputs as ci.yml's gate, so this leg restores its rolling entry.
+      dev-strip: true
+      dev-debug: "0"
+      cache-workspace-crates: true
+      cache-max-size: "6"
+      packages: >-
+        pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+        libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+        libasound2-dev libvulkan1
+      linux-env: FILMCRAFT_REQUIRE_GPU=1
+      env: NEXTEST_PROFILE=ci-retry

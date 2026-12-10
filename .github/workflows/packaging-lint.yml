@@ -4,9 +4,11 @@ name: Packaging lint
 
 on:
   push:
-    branches: [main, release]
+    branches: [main, release, xc/base]
     paths: [".github/workflows/**", ".github/actionlint.yaml", "packaging/**", "assets/app-icon/**", "docs/nightly-signing-policy.example.json", ".github/nightly-signing-policy.json", ".github/nightly-linux-signing-key.asc", "sonar-project.properties"]
   pull_request:
+    # Fork only (D47): a pull request into xc/base runs xc-quick.yml instead; the push that merges it runs this.
+    branches-ignore: [xc/base]
     paths: [".github/workflows/**", ".github/actionlint.yaml", "packaging/**", "assets/app-icon/**", "docs/nightly-signing-policy.example.json", ".github/nightly-signing-policy.json", ".github/nightly-linux-signing-key.asc", "sonar-project.properties"]
   workflow_dispatch:
 
@@ -20,11 +22,13 @@ concurrency:
 jobs:
   lint:
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
-    uses: storytold/craft-common-actions/.github/workflows/packaging-lint.yml@main
+    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/packaging-lint.yml@xc/base
 
   windows-install-policy:
     timeout-minutes: 10
     name: Windows installation policy (no app build)
+    # Fork only: XC_LINUX_ONLY=1 (repository variable) runs Linux CI only (D37); unset, it runs.
+    if: vars.XC_LINUX_ONLY != '1'
     runs-on: windows-latest
     steps:
       - name: Harden runner
