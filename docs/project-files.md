@@ -53,7 +53,9 @@ The source project file and its media are left untouched.
 Use `file.import {paths: ["source.fcproj"], bin?}` through automation or
 `filmcraft-cli --project destination.fcproj --save import source.fcproj` from the shell.
 The result lists new timeline IDs in `sequences`. Each native-project entry under
-`documents` includes `path`, `items`, `sequences`, and `missingMedia`.
+`documents` includes `path`, `items`, `sequences`, and `missingMedia`. In the desktop app the
+missing-media check runs in the background (see Offline media): there `missingMedia` can be `null`
+with `missingMediaCheck: "running"`, which means not yet known, not none missing.
 
 ### Schema history
 
@@ -469,7 +471,17 @@ have no identity, so relinking them skips the fingerprint check.
 - **Opening a project** checks every file (`media.findMissing`). Missing items don't stop the open.
   They render the **offline slate** (`crates/render/src/offline.rs`, our own design: a red striped
   field, a warning triangle, "MEDIA NOT FOUND", the file name and a hint), their audio is silent,
-  and the app opens the **Link Media** dialog. `file.open` returns `missingMedia`.
+  and the app opens the **Link Media** dialog. `file.open` and `file.recover` return `missingMedia`
+  (how many items are missing or offline).
+- **The check in the background.** The desktop app runs that check, and the one after an import
+  (`file.import`), on a worker thread (`relink::MediaCheck::background`), so a project whose media
+  sits on a slow network share opens without waiting for it. Until the check is done, `file.open`
+  and `file.recover` return `missingMedia: null` and `missingMediaCheck: "running"` (a project
+  import's `documents` entry likewise), and the Link Media dialog and the "missing" notices come
+  when it is: the window looks every pass, and the next command sent over the control channel
+  applies it first, so `media.findMissing` or `media.status` then see the result. A check is
+  dropped when another project is opened before it is done. The CLI, `mcp --headless` and the web
+  app check on the spot, as before. `media.linkMedia` and `media.findMissing` always check on the spot.
 - **Make Offline** (`media.makeOffline {items?, deleteFiles?}`) sets `MediaClip::offline`. The clip
   then shows "MEDIA SET OFFLINE" even though the file exists, until it is linked again. Files are
   deleted only with `deleteFiles: true`.

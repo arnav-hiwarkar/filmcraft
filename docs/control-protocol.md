@@ -160,6 +160,11 @@ management commands and dialog ids: offline media and relinking (`media.findMiss
 proxies (`media.createProxies`, `media.attachProxies`, `media.toggleProxies`, `proxies.*`), ingest
 (`project.ingestSettings`) and the Project Manager (`file.projectManager`, `pm.*`).
 
+In the desktop app, `file.open`, `file.recover` and a project import through `file.import` return
+before their missing-media check is done: `missingMedia` is `null` and `missingMediaCheck` is
+`"running"` (not yet known, not none missing). The next command applies the finished check first;
+`media.findMissing` gives the list on the spot. See Offline media in [project-files.md](project-files.md).
+
 **Moving clips**: `timeline.move {moves: [{clip, track, time}], insert?, linked?, captions?}` → `{moved: [clip ids]}`.
 `time` is ticks or a time object at the sequence rate (`{"seconds": 2}`, `{"frame": 48}`, `{"timecode": "00:00:02:00"}`),
 and an entry without a `clip`, `track` or `time` is refused by its index. With Linked Selection on (the default; `linked` overrides the toggle for one call) the linked
