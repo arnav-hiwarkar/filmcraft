@@ -67,7 +67,9 @@ fn project_with(width: u32, height: u32, adjusted: bool) -> (Arc<filmcraft_proje
             markers: vec![],
             offline: false,
             proxy: None,
+            proxy_made_from: None,
             identity: None,
+            last_read: None,
         })),
         None,
     );
@@ -122,7 +124,9 @@ fn project_with_push_transition(width: u32, height: u32) -> (Arc<filmcraft_proje
                 markers: vec![],
                 offline: false,
                 proxy: None,
+                proxy_made_from: None,
                 identity: None,
+                last_read: None,
             })),
             None,
         );
@@ -225,6 +229,7 @@ fn assert_push_transition_export(base: &std::path::Path) {
 #[test]
 fn gpu_export_matches_cpu_and_counts() {
     let Some(_) = filmcraft_gpu::ExportRenderer::new() else {
+        assert!(std::env::var_os("FILMCRAFT_REQUIRE_GPU").is_none(), "required GPU test could not initialize the export renderer");
         eprintln!("SKIPPED (gpu export pipeline): no adapter");
         return;
     };

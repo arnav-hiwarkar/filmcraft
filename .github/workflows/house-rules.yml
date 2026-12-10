@@ -2,7 +2,7 @@ name: House rules
 
 on:
   push:
-    branches: [main]
+    branches: [main, xc/base]
     paths:
       - AGENTS.md
       - CLAUDE.md
@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   house-rules:
-    uses: storytold/craft-common-actions/.github/workflows/house-rules.yml@main
+    if: vars.XC_QUICK != '1' || github.event_name != 'pull_request'
+    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/house-rules.yml@xc/base
     with:
       rust: true
