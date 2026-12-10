@@ -1,0 +1,89 @@
+name: xc-quick
+
+# Fork only (D47, D48): the one check a fork pull request runs, as ONE job (no `needs`, no result
+# job). It selects the tests the change reaches with the gate's select-platforms step (the crates
+# owning a changed file, declared readers and reverse dependencies; the build setup, a Cargo.toml,
+# Cargo.lock or the toolchain select everything), restores the rolling cache entry ci.yml's gate
+# saves on every push to xc/base (same gate-setup inputs, so the same key; restore only), then runs
+# `cargo xtask ci --lint` (fmt, clippy -D warnings, ...) and `cargo xtask ci --tests`. With the repo
+# variable XC_QUICK=1, every other workflow's jobs skip pull requests and run on the xc/base push.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xc-quick-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quick:
+    name: xc-quick
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      # The merge commit and its first parent, for the test selection.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: select
+        if: github.event_name == 'pull_request'
+        uses: arnav-hiwarkar/craft-common-actions/actions/select-platforms@1d75b991611e03e9559432467b890d4b8ccba6cb
+        with:
+          os: '["ubuntu-24.04"]'
+          select-os: '[]'
+          select-tests: true
+      - name: Test selection
+        if: github.event_name == 'pull_request'
+        env:
+          TESTS: ${{ steps.select.outputs.tests }}
+          FILTER: ${{ steps.select.outputs.filter }}
+          SKIP: ${{ steps.select.outputs.skip }}
+        run: |
+          {
+            echo "GATE_TESTS=$TESTS"
+            echo "GATE_TEST_FILTER=$FILTER"
+            echo "GATE_TEST_SKIP=$SKIP"
+          } >> "$GITHUB_ENV"
+      # ci.yml's gate inputs and gate.yml's defaults, so the cache key is the same.
+      - name: Setup
+        uses: arnav-hiwarkar/craft-common-actions/actions/gate-setup@1d75b991611e03e9559432467b890d4b8ccba6cb
+        with:
+          craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          require-craft-fonts: true
+          env: NEXTEST_PROFILE=ci-retry
+          linux-env: FILMCRAFT_REQUIRE_GPU=1
+          dev-debug: "0"
+          dev-strip: true
+          free-disk-space: true
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+            libasound2-dev libvulkan1
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+          tools: cargo-nextest@0.9.150
+          cache-version: v2
+          cache-job: gate
+          cache-save: false
+          cache-workspace-crates: true
+          writes: false
+      - name: Lint
+        run: cargo xtask ci --lint
+      - name: Selected tests
+        run: cargo xtask ci --tests
+      - name: Lockfile unchanged
+        run: git diff --exit-code -- Cargo.lock
