@@ -3,14 +3,15 @@
 
 use std::sync::Arc;
 
-use filmcraft_media::Generator;
 use filmcraft_media::generators::GeneratorSource;
+use filmcraft_media::{DemoScene, Generator};
 use filmcraft_project::{ClipId, Label, ParamValue, SequenceSettings, TrackKind, find_effect};
+use filmcraft_render::preview::RenderIdentity;
 use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick, TimeRange};
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::previews::BarState;
+use crate::previews::{BarState, PreviewStore};
 
 fn tmp(name: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -137,6 +138,85 @@ fn render_turns_green_edit_invalidates_and_undo_restores() {
     assert_eq!(states(&s), vec!["yellow", "none"]);
     assert_eq!(s.previews.count(), 0);
     assert!(!s.is_enabled("sequence.deleteRenderFiles"), "disabled with no files");
+    let _ = std::fs::remove_dir_all(s.previews.dir().unwrap());
+}
+
+#[test]
+fn renderer_build_change_rejects_existing_previews() {
+    let (mut s, tint) = session("renderer-build");
+    let seq = s.state.active_sequence.unwrap();
+    render_tint(&mut s, tint);
+    let job = s.execute("sequence.renderAudio", json!({"wait": true})).unwrap();
+    job_ok(&s, &job);
+    let video = s.previews.segments(&s.project, seq);
+    let audio = s.previews.audio_segments(&s.project, seq);
+    assert!(s.previews.is_rendered(&video[0]));
+    assert!(s.previews.has_audio(&audio[0].hash));
+
+    let mut identity = RenderIdentity::current(false);
+    identity.build.push_str("-other-build");
+    let reopened = PreviewStore::with_identity(identity);
+    let dir = s.previews.dir().unwrap();
+    reopened.set_dir(Some(dir.clone()));
+    assert_eq!(reopened.count(), s.previews.count(), "the original files are still indexed");
+    assert!(!reopened.is_rendered(&reopened.segments(&s.project, seq)[0]));
+    assert!(!reopened.has_audio(&reopened.audio_segments(&s.project, seq)[0].hash));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn attaching_and_toggling_proxies_preserves_rendered_previews() {
+    use crate::media_test_util::{make_movie, session_with, tmp_dir};
+
+    let root = tmp_dir("preview-proxy");
+    let original = root.join("original.mov");
+    let proxy = root.join("proxy.mov");
+    make_movie(&original, DemoScene::Aurora, 64, 36, 8);
+    make_movie(&proxy, DemoScene::Plasma, 32, 18, 8);
+    let (mut s, items, seq) = session_with(&[&original]);
+    s.previews.set_dir(Some(root.join("previews")));
+    s.execute("media.toggleProxies", json!({"enabled": false})).unwrap();
+    let job = s.execute("sequence.renderInToOut", json!({"wait": true})).unwrap();
+    job_ok(&s, &job);
+    let state = |s: &Session| s.previews.state_of(&s.previews.segments(&s.project, seq)[0]);
+    assert_eq!(state(&s), BarState::Green);
+
+    s.execute("media.attachProxies", json!({"item": items[0].0, "path": proxy.to_string_lossy()})).unwrap();
+    assert_eq!(state(&s), BarState::Green, "attaching a proxy keeps the preview");
+    s.execute("media.toggleProxies", json!({"enabled": true})).unwrap();
+    assert!(s.media.use_proxies());
+    assert_eq!(state(&s), BarState::Green, "enabling proxies keeps the preview");
+    s.execute("media.toggleProxies", json!({"enabled": false})).unwrap();
+    assert!(!s.media.use_proxies());
+    assert_eq!(state(&s), BarState::Green, "disabling proxies keeps the preview");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn trimming_a_clip_tail_preserves_its_earlier_preview_window() {
+    let (mut s, tint) = session("trim-window");
+    let seq = s.state.active_sequence.unwrap();
+    let rate = FrameRate::FPS_24;
+    s.edit_sequence("one clip across two windows", |q, _, _| {
+        q.video_tracks[0].items.truncate(1);
+        q.video_tracks[0].items[0].duration = rate.tick_of(52);
+        Ok(())
+    })
+    .unwrap();
+    let job = render_tint(&mut s, tint);
+    assert_eq!(job["segments"], 2, "a 52-frame stretch spans two 48-frame windows");
+    assert_eq!(job["frames"], 52);
+    let preview = |s: &Session, frame| s.previews.frame(&s.media, &s.project, seq, frame, 1.0);
+    let before = preview(&s, 47).unwrap().to_rgba8();
+    assert!(preview(&s, 48).is_some());
+
+    s.edit_sequence("trim the last two frames", |q, _, _| {
+        q.find_item_mut(tint).unwrap().1.duration = rate.tick_of(50);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(preview(&s, 47).unwrap().to_rgba8(), before, "the earlier window still plays from cache");
+    assert!(preview(&s, 48).is_none(), "the shortened tail window needs a fresh preview");
     let _ = std::fs::remove_dir_all(s.previews.dir().unwrap());
 }
 
