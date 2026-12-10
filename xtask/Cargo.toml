@@ -11,3 +11,6 @@ workspace = true
 [dependencies]
 serde_json = { workspace = true }
 filmcraft-testkit = { workspace = true }
+
+[package.metadata.craft]
+reads = ["packaging/macos"]
