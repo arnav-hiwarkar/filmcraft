@@ -107,10 +107,6 @@ pub struct PreviewStore {
     pub live: Arc<filmcraft_render::mixer::LiveMix>,
 }
 
-fn video_name(hash: &str) -> String {
-    format!("{hash}.mov")
-}
-
 /// A rendered stretch of one segment: frames `off..off + len` counted from the segment start, in
 /// file `name`. A whole-segment preview has `off` 0 and `len` [`WHOLE`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,7 +120,7 @@ const WHOLE: i64 = i64::MAX;
 
 /// File name of the preview of frames `off..off + len` of a segment of `frames` frames.
 fn part_name(hash: &str, off: i64, len: i64, frames: i64) -> String {
-    if off == 0 && len >= frames { video_name(hash) } else { format!("{hash}-{off}-{len}.mov") }
+    if off == 0 && len >= frames { format!("{hash}.mov") } else { format!("{hash}-{off}-{len}.mov") }
 }
 
 /// `(hash, off, len)` of a video preview file name (`<hash>.mov` or `<hash>-<off>-<len>.mov`).
