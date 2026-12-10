@@ -295,3 +295,39 @@ fn program_monitor_plays_on_while_a_value_is_dragged() {
     assert!(frames.len() >= 5, "the picture kept playing during the drag: frames shown {frames:?}");
     assert!(newest > at_rest.revision, "the picture showed the dragged value, not only the one from before");
 }
+
+/// N7-F11f: `perf.stats.ui` counts repaint requests apart from UI passes. Three requests before
+/// each pass are three requests and one pass; a reset starts a new window.
+#[test]
+fn perf_stats_counts_repaint_requests_apart_from_passes() {
+    let mut d = Driver::demo();
+    d.settled();
+    let before = d.ok("perf.stats", json!({"reset": true}));
+    let passes = 10;
+    for _ in 0..passes {
+        for _ in 0..3 {
+            d.harness.ctx.request_repaint();
+        }
+        d.frames(1);
+    }
+    let v = d.ok("perf.stats", json!({}))["ui"].clone();
+    let requests = &v["repaintRequests"];
+    let ours: u64 = requests["byCause"].as_object().unwrap().iter().filter(|(k, _)| k.contains("perf_ui.rs")).map(|(_, n)| n.as_u64().unwrap()).sum();
+    assert!(ours >= 3 * passes, "every request this test made is counted: {v}");
+    assert!(requests["total"].as_u64().unwrap() >= ours, "{v}");
+    let counted = v["uiPasses"].as_u64().unwrap();
+    assert!(counted >= passes, "each pass run is counted: {v}");
+    assert!(ours > counted, "requests one pass satisfies count once as a pass: {v}");
+    assert!(v["passesPerS"].as_f64().unwrap() >= 0.0 && v["viewerFrames"].is_u64(), "{v}");
+    let ms = &v["passMs"];
+    let (p50, p95, max) = (ms["p50"].as_f64().unwrap(), ms["p95"].as_f64().unwrap(), ms["max"].as_f64().unwrap());
+    assert!(0.0 <= p50 && p50 <= p95 && p95 <= max, "{v}");
+    assert_eq!(ms["samples"].as_u64().unwrap() + ms["dropped"].as_u64().unwrap(), counted, "one time per counted pass: {v}");
+    assert!(v["compositeMs"].is_object() && v["fps"].is_number() && v["frameMs"].is_number(), "{v}");
+    // the reset answered the old window, which had passes the new one does not
+    assert!(before["ui"]["uiPasses"].as_u64().unwrap() > 0, "{before}");
+    let after = d.ok("perf.stats", json!({"reset": true}))["ui"].clone();
+    assert!(after["uiPasses"].as_u64().unwrap() >= counted, "{after}");
+    let fresh = d.ok("perf.stats", json!({}))["ui"].clone();
+    assert!(fresh["uiPasses"].as_u64().unwrap() < counted, "a reset starts a new window: {fresh}");
+}
