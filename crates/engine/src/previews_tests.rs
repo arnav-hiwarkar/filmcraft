@@ -3,14 +3,15 @@
 
 use std::sync::Arc;
 
-use filmcraft_media::Generator;
 use filmcraft_media::generators::GeneratorSource;
+use filmcraft_media::{DemoScene, Generator};
 use filmcraft_project::{ClipId, Label, ParamValue, SequenceSettings, TrackKind, find_effect};
+use filmcraft_render::preview::RenderIdentity;
 use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick, TimeRange};
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::previews::BarState;
+use crate::previews::{BarState, PreviewStore};
 
 fn tmp(name: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -137,6 +138,139 @@ fn render_turns_green_edit_invalidates_and_undo_restores() {
     assert_eq!(states(&s), vec!["yellow", "none"]);
     assert_eq!(s.previews.count(), 0);
     assert!(!s.is_enabled("sequence.deleteRenderFiles"), "disabled with no files");
+    let _ = std::fs::remove_dir_all(s.previews.dir().unwrap());
+}
+
+#[test]
+fn renderer_build_change_rejects_existing_previews() {
+    let (mut s, tint) = session("renderer-build");
+    let seq = s.state.active_sequence.unwrap();
+    render_tint(&mut s, tint);
+    let job = s.execute("sequence.renderAudio", json!({"wait": true})).unwrap();
+    job_ok(&s, &job);
+    let video = s.previews.segments(&s.project, seq);
+    let audio = s.previews.audio_segments(&s.project, seq);
+    assert!(s.previews.is_rendered(&video[0]));
+    assert!(s.previews.has_audio(&audio[0].hash));
+
+    let mut identity = RenderIdentity::current(false);
+    identity.build.push_str("-other-build");
+    let reopened = PreviewStore::with_identity(identity);
+    let dir = s.previews.dir().unwrap();
+    reopened.set_dir(Some(dir.clone()));
+    assert_eq!(reopened.count(), s.previews.count(), "the original files are still indexed");
+    assert!(!reopened.is_rendered(&reopened.segments(&s.project, seq)[0]));
+    assert!(!reopened.has_audio(&reopened.audio_segments(&s.project, seq)[0].hash));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn attaching_and_toggling_proxies_preserves_rendered_previews() {
+    use crate::media_test_util::{make_movie, session_with, tmp_dir};
+
+    let root = tmp_dir("preview-proxy");
+    let original = root.join("original.mov");
+    let proxy = root.join("proxy.mov");
+    make_movie(&original, DemoScene::Aurora, 64, 36, 8);
+    make_movie(&proxy, DemoScene::Plasma, 32, 18, 8);
+    let (mut s, items, seq) = session_with(&[&original]);
+    s.previews.set_dir(Some(root.join("previews")));
+    s.execute("media.toggleProxies", json!({"enabled": false})).unwrap();
+    let job = s.execute("sequence.renderInToOut", json!({"wait": true})).unwrap();
+    job_ok(&s, &job);
+    let state = |s: &Session| s.previews.state_of(&s.previews.segments(&s.project, seq)[0]);
+    assert_eq!(state(&s), BarState::Green);
+
+    s.execute("media.attachProxies", json!({"item": items[0].0, "path": proxy.to_string_lossy()})).unwrap();
+    assert_eq!(state(&s), BarState::Green, "attaching a proxy keeps the preview");
+    s.execute("media.toggleProxies", json!({"enabled": true})).unwrap();
+    assert!(s.media.use_proxies());
+    assert_eq!(state(&s), BarState::Green, "enabling proxies keeps the preview");
+    s.execute("media.toggleProxies", json!({"enabled": false})).unwrap();
+    assert!(!s.media.use_proxies());
+    assert_eq!(state(&s), BarState::Green, "disabling proxies keeps the preview");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn trimming_a_clip_tail_preserves_its_earlier_preview_window() {
+    let (mut s, tint) = session("trim-window");
+    let seq = s.state.active_sequence.unwrap();
+    let rate = FrameRate::FPS_24;
+    s.edit_sequence("one clip across two windows", |q, _, _| {
+        q.video_tracks[0].items.truncate(1);
+        q.video_tracks[0].items[0].duration = rate.tick_of(52);
+        Ok(())
+    })
+    .unwrap();
+    let job = render_tint(&mut s, tint);
+    assert_eq!(job["segments"], 2, "a 52-frame stretch spans two 48-frame windows");
+    assert_eq!(job["frames"], 52);
+    let preview = |s: &Session, frame| s.previews.frame(&s.media, &s.project, seq, frame, 1.0);
+    let before = preview(&s, 47).unwrap().to_rgba8();
+    assert!(preview(&s, 48).is_some());
+
+    s.edit_sequence("trim the last two frames", |q, _, _| {
+        q.find_item_mut(tint).unwrap().1.duration = rate.tick_of(50);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(preview(&s, 47).unwrap().to_rgba8(), before, "the earlier window still plays from cache");
+    assert!(preview(&s, 48).is_none(), "the shortened tail window needs a fresh preview");
+    let _ = std::fs::remove_dir_all(s.previews.dir().unwrap());
+}
+
+#[test]
+fn a_library_lut_edit_rerenders_only_the_window_that_uses_it() {
+    use filmcraft_color::{Lut, Lut3d};
+    let (mut s, tint) = session("lut");
+    let seq = s.state.active_sequence.unwrap();
+    let neutral: Arc<str> = Lut::from_cube(Lut3d::from_fn(5, |c| c)).to_cube().into();
+    let white: Arc<str> = Lut::from_cube(Lut3d::from_fn(5, |_| [1.0; 3])).to_cube().into();
+    s.edit("look", |p, _| {
+        p.luts.push(filmcraft_project::ProjectLut { id: "look".into(), name: "Look".into(), source_path: None, format: "cube".into(), text: neutral });
+        let mut fx = find_effect("lumetri").unwrap().instance();
+        fx.params.get_mut("input_lut").unwrap().value = ParamValue::Text("lib:look".into());
+        p.sequence_mut(seq).unwrap().find_item_mut(tint).unwrap().1.effects.push(fx);
+        Ok(())
+    })
+    .unwrap();
+    let job = s.execute("sequence.renderInToOut", json!({"wait": true})).unwrap();
+    job_ok(&s, &job);
+    let preview = |s: &Session, frame| s.previews.frame(&s.media, &s.project, seq, frame, 1.0);
+    let before = preview(&s, 5).expect("the LUT window plays from its preview").to_rgba8();
+    let other = preview(&s, 30).expect("the plain window plays from its preview").to_rgba8();
+
+    s.edit("new LUT content under the same id", |p, _| {
+        p.luts.iter_mut().find(|l| l.id == "look").unwrap().text = white;
+        Ok(())
+    })
+    .unwrap();
+    assert!(preview(&s, 5).is_none(), "the window using the LUT lost its preview");
+    assert_eq!(preview(&s, 30).expect("the plain window still hits").to_rgba8(), other);
+    let job = s.execute("sequence.renderInToOut", json!({"wait": true})).unwrap();
+    job_ok(&s, &job);
+    assert_eq!(job["segments"], 1, "only the window using the LUT renders again");
+    let after = preview(&s, 5).expect("the re-rendered window plays from its preview").to_rgba8();
+    assert!(max_diff(&before, &after) > 32, "the new LUT reached the preview picture");
+    let _ = std::fs::remove_dir_all(s.previews.dir().unwrap());
+}
+
+#[test]
+fn registering_a_font_rekeys_the_stores_text_window_without_a_project_edit() {
+    // a graphics template registers its fonts without a new project snapshot
+    let (mut s, tint) = session("fonts");
+    let seq = s.state.active_sequence.unwrap();
+    s.edit("title", |p, _| {
+        p.sequence_mut(seq).unwrap().find_item_mut(tint).unwrap().1.effects.push(find_effect("simple_text").unwrap().instance());
+        Ok(())
+    })
+    .unwrap();
+    let before = s.previews.segments(&s.project, seq);
+    filmcraft_text::fonts::add_font_data(filmcraft_text::fonts::INTER_BOLD.to_vec());
+    let after = s.previews.segments(&s.project, seq);
+    assert_ne!(before[0].hash, after[0].hash, "the window that draws text");
+    assert_eq!(before[1].hash, after[1].hash, "the window without text");
     let _ = std::fs::remove_dir_all(s.previews.dir().unwrap());
 }
 
