@@ -7,7 +7,9 @@ have their own jobs.
 The shared gate selects changed workspace members, declared readers and reverse
 dependencies. A library or build-setup change runs four nextest shards. The
 `full-ci` label, integration cars and pushes to `xc/base` run the whole Linux
-suite. Nextest logs retry-only passes as `FLAKY`. A labelled `sonar` pull
+suite. Pushes to other `xc/` branches run the full suite until a fork PR
+covers the branch. Once a PR is open, its affected gate checks the merge
+commit. Nextest logs retry-only passes as `FLAKY`. A labelled `sonar` pull
 request runs separate coverage when the fork has SonarCloud credentials.
 
 After the CI port lands on `xc/base`, seed or refresh its workspace cache:

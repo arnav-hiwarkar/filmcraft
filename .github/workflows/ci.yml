@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [xc/base]
+    branches: ['xc/**']
   pull_request:
     branches: ['xc/**']
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
@@ -23,10 +23,39 @@ concurrency:
   group: >-
     ci-${{ github.event_name == 'pull_request'
     && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || github.event.label.name == 'full-ci')
-    && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    && github.ref
+    || github.event_name == 'push' && github.ref != 'refs/heads/xc/base' && github.ref
+    || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/xc/base') }}
 
 jobs:
+  push-scope:
+    if: github.event_name == 'push' && github.ref != 'refs/heads/xc/base'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      covered: ${{ steps.pr.outputs.covered }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Check for an open stack pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The PR checks its merge commit. A standalone branch still gets a full gate.
+          if covered=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" \
+            --jq 'any(.[]; .base.ref | startswith("xc/"))'); then
+            echo "covered=$covered" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not check for an open pull request. Running the full gate."
+          fi
+
   many-tests:
     if: >-
       github.event_name == 'pull_request'
@@ -46,8 +75,10 @@ jobs:
         .github/*
 
   gate:
-    needs: many-tests
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.many-tests.result != 'skipped') }}
+    needs: [many-tests, push-scope]
+    if: >-
+      ${{ !cancelled() && needs.push-scope.outputs.covered != 'true'
+      && (github.event_name != 'pull_request' || needs.many-tests.result != 'skipped') }}
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
