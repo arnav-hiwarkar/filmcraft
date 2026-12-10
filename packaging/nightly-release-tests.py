@@ -683,7 +683,8 @@ class NightlyInstalledPolicy(unittest.TestCase):
                 source = (ROOT / row["workflow_path"]).read_text()
                 push = push_block(source)
                 self.assertIsNotNone(push, "a required workflow must run on main pushes")
-                self.assertIn("branches: [main]", push)
+                # The development fork also pushes its trunk (xc/base); main must stay first in the list.
+                self.assertRegex(push, r"branches: \[main(?:, [\w./-]+)*\]")
                 self.assertNotRegex(push, r"(?m)^\s+paths(?:-ignore)?:", "a path filter would leave candidates without a run")
                 names = [job["name"] for job in row["jobs"]]
                 self.assertEqual(len(names), len(set(names)))
