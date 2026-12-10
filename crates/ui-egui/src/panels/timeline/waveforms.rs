@@ -274,7 +274,9 @@ pub(super) fn waveform_display_gain(source_peak: f32, clip_gain_db: f64) -> f32 
 fn sequence_audio_key(project: &filmcraft_project::Project, item: ItemId) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for seg in filmcraft_render::preview::audio_segments(project, item) {
+    // the waveform follows the edit, not the renderer build: any identity keys the same edits
+    let identity = filmcraft_render::preview::RenderIdentity::current(false);
+    for seg in filmcraft_render::preview::audio_segments(project, item, &identity) {
         (seg.first_sample, seg.samples, seg.hash).hash(&mut h);
     }
     project.sequence(item).map(|q| (q.duration().0, q.settings.sample_rate)).hash(&mut h);

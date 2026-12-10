@@ -10,6 +10,7 @@ mod frame;
 mod gpu;
 mod input;
 mod keys;
+pub(crate) mod perf_probe;
 mod playback;
 mod prefs;
 mod textures;
@@ -68,6 +69,7 @@ impl FilmcraftApp {
             intake: None,
             os_requests: None,
             os_files: Default::default(),
+            quit_frame: None,
             color_panel: Default::default(),
             color_panel_slot: None,
             hosted_color_panel: Default::default(),
@@ -143,6 +145,7 @@ impl FilmcraftApp {
             window_files: Vec::new(),
             timeline_view_last: None,
             fps: 60.0,
+            perf_probe: Default::default(),
             last_time: 0.0,
             tl: Default::default(),
             meters: Default::default(),
@@ -370,6 +373,7 @@ impl FilmcraftApp {
         updates_ui::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.tick_media_refresh(ctx, now);
+        self.tick_media_check(ctx);
     }
 
     /// Apply engine events that change the active sequence/view, toast or project.
@@ -412,6 +416,8 @@ impl FilmcraftApp {
     /// logic subsystems (meters and voice-over, the control channel, the commands the framework
     /// fired), advance playback and poll jobs. Safe on hidden logic-only callbacks.
     pub fn logic_inner(&mut self, ctx: &egui::Context) {
+        // First: `perf.stats.ui` counts the repaint requests that led to this pass and times it from here.
+        self.perf_probe.begin_tick(ctx);
         // Remember the pass's clock before anything reads `now()`. A hidden logic-only tick keeps
         // the last UI time (which is stale there), so `now()` never runs behind the host clock.
         self.ui_clock = self.ui_clock.max(ctx.input(|i| i.time));
@@ -465,6 +471,7 @@ impl FilmcraftApp {
             self.apply_prefs(&ctx);
             self.sync_timeline_view();
             self.ui.script.sync_project(&self.session.project_instance, &self.session.state.script_tabs);
+            self.ui.project_panel.sync_project(&self.session.project_instance);
             panels::metadata::follow_selection(self, &ctx);
             self.handle_drops(&ctx);
             menu_model::sync(self, &ctx);
@@ -551,5 +558,8 @@ impl eframe::App for FilmcraftApp {
         self.ui_inner(ui, frame);
         #[cfg(not(target_arch = "wasm32"))]
         self.pump_file_panels(ui.ctx(), frame);
+        let composite = self.gpu.as_ref().and_then(|g| g.last_key.map(|k| (k, g.last_ms)));
+        let picture = self.program_picture();
+        self.perf_probe.end_pass(ui.ctx(), picture, composite);
     }
 }

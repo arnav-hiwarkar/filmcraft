@@ -11,7 +11,7 @@
 //! the CPU renderer; a `FramePlan::Image` plan (HDR / wide gamut / anything the plan sends to the
 //! CPU) is returned unchanged — it already is the CPU image.
 
-use crate::{GpuCompositor, prepare_with};
+use crate::{GpuCompositor, PreparedPlan, prepare_with};
 use filmcraft_project::{ItemId, Project};
 use filmcraft_render::plan::{DeviceCaps, FramePlan, plan_frame};
 use filmcraft_render::{Image, RenderOptions, SourceProvider};
@@ -89,11 +89,6 @@ fn device_failed() -> bool {
 }
 
 pub struct ExportRenderer {
-    _instance: wgpu::Instance,
-    #[expect(dead_code, reason = "kept for future frame-accuracy flows (readback fences)")]
-    device: wgpu::Device,
-    #[expect(dead_code, reason = "kept for future frame-accuracy flows (readback fences)")]
-    queue: wgpu::Queue,
     compositor: GpuCompositor,
 }
 
@@ -103,7 +98,7 @@ impl ExportRenderer {
     pub fn new() -> Option<Self> {
         // `None` is kept too: a machine without an adapter does not search again on every export
         static SHARED: std::sync::OnceLock<Option<(wgpu::Instance, wgpu::Device, wgpu::Queue)>> = std::sync::OnceLock::new();
-        let (instance, device, queue) = SHARED
+        let (_, device, queue) = SHARED
             .get_or_init(|| {
                 // A build without a wgpu backend for this platform (`cargo build -p filmcraft-cli`
                 // alone: this crate asks for none) has no GPU to offer, and `Instance::default()`
@@ -135,13 +130,11 @@ impl ExportRenderer {
                 device.set_device_lost_callback(|reason, msg| mark_device_failed(&format!("GPU device lost ({reason:?}): {msg}")));
                 Some((instance, device, queue))
             })
-            .as_ref()?
-            .clone();
+            .as_ref()?;
         if device_failed() {
             return None;
         }
-        let compositor = GpuCompositor::new(&device, &queue);
-        Some(Self { _instance: instance, device, queue, compositor })
+        Some(Self { compositor: GpuCompositor::new(device, queue) })
     }
 
     /// What this renderer's device runs: frames are planned with it, here and by the export
@@ -154,21 +147,10 @@ impl ExportRenderer {
     /// render size), or `None` when this frame must go to the CPU renderer.
     pub fn render(&mut self, project: &Project, seq: ItemId, t: Tick, opts: RenderOptions, sources: &dyn SourceProvider) -> Option<Image> {
         let plan = plan_frame(project, seq, t, opts, self.compositor.caps(), sources);
-        match &plan {
-            // Already the CPU image: return it unchanged instead of rendering it twice.
-            FramePlan::Image(img) => Some(img.clone()),
-            FramePlan::Layers { .. } | FramePlan::Composite { .. } => {
-                if device_failed() {
-                    return None;
-                }
-                // 10-bit planes as their codes where the device takes 16-bit normalized textures
-                let prep = prepare_with(&plan, self.compositor.uploads_raw_16bit());
-                let (w, h, px) = self.compositor.render_export_prepared(&plan, Some(&prep))?;
-                // an error reported while this frame was drawn leaves its pixels untrusted
-                if device_failed() {
-                    return None;
-                }
-                timing::add_frame();
+        match plan {
+            FramePlan::Image(img) => Some(img),
+            plan @ (FramePlan::Layers { .. } | FramePlan::Composite { .. }) => {
+                let (w, h, px) = self.render_prepared(&plan, GpuCompositor::render_export_prepared)?;
                 Some(Image { w: w as usize, h: h as usize, px })
             }
         }
@@ -187,23 +169,28 @@ impl ExportRenderer {
         sources: &dyn SourceProvider,
     ) -> Option<(usize, usize, Vec<u8>)> {
         let plan = plan_frame(project, seq, t, opts, self.compositor.caps(), sources);
-        match &plan {
-            // Already the CPU image: encode it here.
+        match plan {
             FramePlan::Image(img) => Some((img.w, img.h, img.over_black_rgba8())),
-            FramePlan::Layers { .. } | FramePlan::Composite { .. } => {
-                if device_failed() {
-                    return None;
-                }
-                // 10-bit planes as their codes where the device takes 16-bit normalized textures
-                let prep = prepare_with(&plan, self.compositor.uploads_raw_16bit());
-                let (w, h, px) = self.compositor.render_export_rgba8_prepared(&plan, Some(&prep))?;
-                if device_failed() {
-                    return None;
-                }
-                timing::add_frame();
+            plan @ (FramePlan::Layers { .. } | FramePlan::Composite { .. }) => {
+                let (w, h, px) = self.render_prepared(&plan, GpuCompositor::render_export_rgba8_prepared)?;
                 Some((w as usize, h as usize, px))
             }
         }
+    }
+
+    fn render_prepared<P>(&mut self, plan: &FramePlan, render: impl FnOnce(&mut GpuCompositor, &FramePlan, Option<&PreparedPlan>) -> Option<P>) -> Option<P> {
+        if device_failed() {
+            return None;
+        }
+        // Keep 10-bit planes as codes when the device supports 16-bit normalized textures.
+        let prep = prepare_with(plan, self.compositor.uploads_raw_16bit());
+        let frame = render(&mut self.compositor, plan, Some(&prep))?;
+        // An error while drawing leaves the pixels untrusted.
+        if device_failed() {
+            return None;
+        }
+        timing::add_frame();
+        Some(frame)
     }
 }
 
@@ -220,6 +207,16 @@ mod tests {
     use std::sync::Arc;
 
     const EPS: f32 = 1e-4;
+
+    #[track_caller]
+    fn test_renderer() -> Option<ExportRenderer> {
+        let renderer = ExportRenderer::new();
+        if renderer.is_none() {
+            assert!(std::env::var_os("FILMCRAFT_REQUIRE_GPU").is_none(), "required GPU test could not initialize the export renderer");
+            eprintln!("SKIPPED (gpu export): no adapter");
+        }
+        renderer
+    }
 
     /// A solid colour generator at 320×180 on V1 (V2 empty) plus a tone generator (mirrors the
     /// export tests' fixture-free project helper).
@@ -311,10 +308,7 @@ mod tests {
 
     #[test]
     fn solid_frame_matches_cpu() {
-        let Some(mut r) = ExportRenderer::new() else {
-            eprintln!("SKIPPED (gpu export parity): no adapter");
-            return;
-        };
+        let Some(mut r) = test_renderer() else { return };
         let (p, seq, m) = project(false);
         let t = Tick::ZERO;
         let cpu = filmcraft_render::render_sequence(&p, seq, t, RenderOptions::default(), &m);
@@ -333,10 +327,7 @@ mod tests {
     /// renderer, and a frame planned for it holds no adjustment step to composite on the CPU here.
     #[test]
     fn adjustment_layers_without_an_effect_stage_go_back_to_the_cpu() {
-        let Some(mut r) = ExportRenderer::new() else {
-            eprintln!("SKIPPED (gpu export adjustment): no adapter");
-            return;
-        };
+        let Some(mut r) = test_renderer() else { return };
         let (p, seq, m) = project(false);
         let mut p = Arc::unwrap_or_clone(p);
         let rate = filmcraft_time::FrameRate::FPS_24;
@@ -435,10 +426,7 @@ mod tests {
     /// reversed, at full and half resolution.
     #[test]
     fn push_under_an_adjustment_layer_exports_on_the_gpu() {
-        let Some(mut r) = ExportRenderer::new() else {
-            eprintln!("SKIPPED (gpu push + adjustment export): no adapter");
-            return;
-        };
+        let Some(mut r) = test_renderer() else { return };
         if r.caps() == DeviceCaps::NONE {
             eprintln!("SKIPPED (gpu push + adjustment export): no effect stage on this device");
             return;
@@ -500,10 +488,7 @@ mod tests {
     /// nested sequence and inside one, at full and half resolution, alpha included.
     #[test]
     fn adjustment_layers_match_the_cpu_renderer() {
-        let Some(mut r) = ExportRenderer::new() else {
-            eprintln!("SKIPPED (gpu adjustment parity): no adapter");
-            return;
-        };
+        let Some(mut r) = test_renderer() else { return };
         if r.caps() == DeviceCaps::NONE {
             eprintln!("SKIPPED (gpu adjustment parity): no effect stage on this device");
             return;
@@ -589,10 +574,7 @@ mod tests {
     /// export on the GPU and match the CPU; a transition it cannot draw stays a CPU frame.
     #[test]
     fn transition_frames_export_on_the_gpu() {
-        let Some(mut r) = ExportRenderer::new() else {
-            eprintln!("SKIPPED (gpu transition export): no adapter");
-            return;
-        };
+        let Some(mut r) = test_renderer() else { return };
         let rate = filmcraft_time::FrameRate::FPS_24;
         let mut p = Project::new("x");
         let mut m = SourceMap::default();
@@ -662,11 +644,7 @@ mod tests {
         use filmcraft_project::{ParamValue, Transition, TransitionId};
         use filmcraft_render::blend::Blend;
 
-        let Some(mut r) = ExportRenderer::new() else {
-            assert!(std::env::var_os("FILMCRAFT_REQUIRE_GPU").is_none(), "required GPU test could not initialize the export renderer");
-            eprintln!("SKIPPED (GPU Halftone Wipe): no adapter");
-            return;
-        };
+        let Some(mut r) = test_renderer() else { return };
         let rate = filmcraft_time::FrameRate::FPS_24;
         let mut project = Project::new("halftone");
         let mut media = SourceMap::default();
@@ -745,10 +723,7 @@ mod tests {
 
     #[test]
     fn transformed_frame_matches_cpu() {
-        let Some(mut r) = ExportRenderer::new() else {
-            eprintln!("SKIPPED (gpu export parity): no adapter");
-            return;
-        };
+        let Some(mut r) = test_renderer() else { return };
         let (p, seq, m) = project(true);
         let t = filmcraft_time::FrameRate::FPS_24.tick_of(10);
         let cpu = filmcraft_render::render_sequence(&p, seq, t, RenderOptions::default(), &m);
@@ -761,10 +736,7 @@ mod tests {
     /// on the CPU (`over_black_rgba8`) byte-for-byte, and stays within the CPU parity bound.
     #[test]
     fn rgba8_frame_matches_float_frame_over_black() {
-        let Some(mut r) = ExportRenderer::new() else {
-            eprintln!("SKIPPED (gpu export parity): no adapter");
-            return;
-        };
+        let Some(mut r) = test_renderer() else { return };
         for transform in [false, true] {
             let (p, seq, m) = project(transform);
             let t = filmcraft_time::FrameRate::FPS_24.tick_of(10);
@@ -834,10 +806,7 @@ mod tests {
     /// `over_black_rgba8()` byte-for-byte.
     #[test]
     fn rgba8_frame_with_effects_matches_float_frame_over_black() {
-        let Some(mut r) = ExportRenderer::new() else {
-            eprintln!("SKIPPED (gpu export parity): no adapter");
-            return;
-        };
+        let Some(mut r) = test_renderer() else { return };
         let rate = filmcraft_time::FrameRate::FPS_24;
         for scene in filmcraft_media::generators::DemoScene::ALL {
             let (p, seq, m) = demo_effects_project(scene, 640, 360, rate);
@@ -1053,10 +1022,7 @@ mod tests {
 
     #[test]
     fn transformed_nested_picture_matches_cpu() {
-        let Some(mut renderer) = ExportRenderer::new() else {
-            eprintln!("SKIPPED (nested GPU parity): no adapter");
-            return;
-        };
+        let Some(mut renderer) = test_renderer() else { return };
         for textured in [false, true] {
             let (mut p, inner, mut sources) = project(false);
             let project = Arc::make_mut(&mut p);
@@ -1108,10 +1074,7 @@ mod tests {
                 self.0.caps()
             }
         }
-        let Some(r) = ExportRenderer::new() else {
-            eprintln!("SKIPPED (gpu export parity): no adapter");
-            return;
-        };
+        let Some(r) = test_renderer() else { return };
         let (p, seq, m) = project(false);
         let gpu = R(r).render(&p, seq, Tick::ZERO, RenderOptions::default(), &m).expect("rendered");
         let cpu = filmcraft_render::render_sequence(&p, seq, Tick::ZERO, RenderOptions::default(), &m);

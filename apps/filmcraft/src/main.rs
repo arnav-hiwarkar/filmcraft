@@ -569,6 +569,8 @@ fn app_creator(
             }),
         );
         let mut session = Session::default();
+        // the window polls each pass: a project on a slow share opens without waiting for its media check
+        session.media_check.background = true;
         if let Some(dir) = data_dir.clone().or_else(default_data_dir) {
             let mut cfg = AutosaveConfig::new(dir);
             cfg.local_offset = local_offset;

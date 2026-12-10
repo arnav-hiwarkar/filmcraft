@@ -263,6 +263,8 @@ pub struct FilmcraftApp {
     pub(crate) os_requests: Option<std::rc::Rc<craft::platform::open::FileIntake>>,
     /// The files of each request to open some, waiting for the save prompt's answer.
     pub(crate) os_files: std::collections::VecDeque<Vec<std::path::PathBuf>>,
+    /// The last frame of a Quit the OS asked for: the one its close request arrives in.
+    pub(crate) quit_frame: Option<u64>,
     /// Where the app colour editor gets its system panel from.
     pub color_panel: widgets::color_picker::ColorPanelSource,
     /// The one app-held system colour panel the app colour editor lends to its picker.
@@ -423,6 +425,8 @@ pub struct FilmcraftApp {
     window_files: Vec<craft::ui::runtime::drag::OsFile>,
     timeline_view_last: Option<filmcraft_engine::project::SequenceView>,
     pub fps: f32,
+    /// The UI-pass probe of `perf.stats.ui`: repaint requests, passes, monitor frames, composites.
+    pub(crate) perf_probe: app::perf_probe::PerfProbe,
     last_time: f64,
     pub tl: panels::timeline::TlState,
     /// The audio meters' levels per strip.
