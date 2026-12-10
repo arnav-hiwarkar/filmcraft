@@ -910,6 +910,21 @@ fn background_session() -> Session {
     s
 }
 
+/// The answers a worker gets about `s`'s project, asked on this thread.
+fn probe_now(s: &Session) -> std::collections::HashMap<String, bool> {
+    let ask = crate::relink::ToAsk::of(&s.project, &s.media, &Default::default());
+    crate::relink::probe(&ask, &*s.services, &Default::default(), &std::sync::atomic::AtomicBool::new(false)).unwrap().probes
+}
+
+/// Wait until `done`. Fails after 10 s instead of hanging.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "never: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// Poll until the background check is applied (or dropped). Fails after 10 s instead of hanging.
 pub(crate) fn settle(s: &mut Session) {
     let start = std::time::Instant::now();
@@ -996,7 +1011,7 @@ fn a_background_check_ends_as_the_check_on_the_spot() {
     assert_eq!(later.execute("media.findMissing", json!({})).unwrap()["missing"], list);
 
     // the worker's answers, taken as the scan's, give the scan's list
-    let probes = crate::relink::probe(&now.project, &now.media, &*now.services, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    let probes = probe_now(&now);
     let answered = crate::relink::scan_items(now.project.items.values(), |path| probes[path]);
     assert_eq!(answered, crate::relink::scan(&now.project, &now.media, &*now.services));
     let _ = std::fs::remove_dir_all(&root);
@@ -1226,6 +1241,63 @@ fn offline_all_while_the_check_runs_acts_on_every_missing_file() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A share stuck on one file: however often the check of a project on it is replaced (opened, then
+/// a new project, again and again), one call about that file is in flight, a replaced check's
+/// worker waiting for it leaves, and the last check lands once the share answers.
+#[test]
+fn replacing_a_check_stuck_on_a_share_asks_it_once() {
+    let root = tmp_dir("relink-background-stuck");
+    let (path, items) = saved_project(&root);
+    std::fs::remove_file(root.join("Media/a.mov")).unwrap();
+    let (mut s, latch, asked) = slow_session_with(Some("b.mov"), false);
+    let waiting = |s: &Session| s.media_check.in_flight.waiting();
+    s.execute("file.open", json!({"path": path})).unwrap();
+    wait_asked(&asked, 1);
+    for _ in 0..4 {
+        s.execute("file.newProject", json!({"name": "Other"})).unwrap();
+        s.poll_media_check();
+        wait_until("the replaced check's worker leaves", || waiting(&s) == 0);
+        s.execute("file.open", json!({"path": path})).unwrap();
+        wait_until("the new check waits for the answer in flight", || waiting(&s) == 1);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "b.mov is asked about once, by the first check");
+    }
+    latch.release();
+    settle(&mut s);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "the last check took the first one's answer");
+    assert_eq!(s.offline.missing, vec![items[0]]);
+    assert!(s.offline.prompt);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A file coming back whose item has a proxy made from it is read anew from a stat the worker took:
+/// applying the check takes no stat on the thread that polls it (the interface's).
+#[test]
+fn media_coming_back_with_a_proxy_is_looked_at_on_the_worker() {
+    let root = tmp_dir("relink-background-proxy-back");
+    let (path, items) = saved_project(&root);
+    let a = root.join("Media/a.mov");
+    std::fs::remove_file(&a).unwrap();
+    let mut s = background_session();
+    s.execute("file.open", json!({"path": path})).unwrap();
+    settle(&mut s);
+    assert_eq!(s.offline.missing, vec![items[0]], "setup: a.mov is missing");
+    let m = std::sync::Arc::make_mut(&mut s.project).item_mut(items[0]).unwrap().as_media_mut().unwrap();
+    // a proxy made from the file read before; the file that comes back has not been read
+    m.proxy_made_from = Some(filmcraft_project::FileRecord { file: a.to_string_lossy().into_owned(), stamp: None, identity: None });
+    m.last_read = None;
+    make_movie(&a, DemoScene::Aurora, W, H, 12);
+    // an unrelated import checks the project again
+    let c = root.join("Media/c.mov");
+    make_movie(&c, DemoScene::CityNight, W, H, 12);
+    s.execute("file.import", json!({"paths": [c.to_string_lossy()]})).unwrap();
+    crate::media_watch::LOOKED_HERE.with(|n| n.set(0));
+    settle(&mut s);
+    assert!(!s.offline.missing.contains(&items[0]), "a.mov came back");
+    assert_eq!(crate::media_watch::LOOKED_HERE.with(std::cell::Cell::get), 0, "no stat was taken on the polling thread");
+    assert!(s.jobs.iter().any(|j| j.label == "Checking proxies are up to date"), "the file is read anew for its proxy");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn items_sharing_a_path_get_one_answer() {
     let root = tmp_dir("relink-shared-path");
@@ -1239,7 +1311,7 @@ fn items_sharing_a_path_get_one_answer() {
     std::sync::Arc::make_mut(&mut s.project).item_mut(items[1]).unwrap().as_media_mut().unwrap().media = shared;
     std::fs::remove_file(&a).unwrap();
 
-    let probes = crate::relink::probe(&s.project, &s.media, &*s.services, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    let probes = probe_now(&s);
     assert_eq!(probes.len(), 1, "one answer per path per check");
     let list = crate::relink::scan_items(s.project.items.values(), |path| probes[path]);
     assert_eq!(list.len(), 2, "{list:?}");
