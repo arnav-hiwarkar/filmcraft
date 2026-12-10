@@ -237,7 +237,6 @@ pub struct H264Decoder {
     avcc: Vec<u8>,
     dec: craft_video::h264::decode::Decoder,
     length_size: usize,
-    draft: bool,
     /// Worker threads (a background decoder gets fewer).
     threads: usize,
 }
@@ -261,13 +260,13 @@ impl H264Decoder {
         let threads = Self::threads_now();
         let dec = Self::make_inner(&avcc, threads)?;
         let length_size = avcc_length_size(&avcc);
-        Ok(Self { avcc, dec, length_size, draft: false, threads })
+        Ok(Self { avcc, dec, length_size, threads })
     }
     /// A decoder for Annex B byte-stream samples (start codes, in-band parameter sets: MXF, TS).
     pub fn annexb() -> Self {
         recycle_h264_planes();
         let threads = Self::threads_now();
-        Self { avcc: Vec::new(), dec: craft_video::h264::decode::Decoder::with_threads(threads), length_size: 0, draft: false, threads }
+        Self { avcc: Vec::new(), dec: craft_video::h264::decode::Decoder::with_threads(threads), length_size: 0, threads }
     }
     /// A decoded picture as a frame: 8-bit pictures as [`PixelData::Yuv8`], deeper ones as
     /// [`PixelData::Yuv16`] at the larger of the luma and chroma depths (a plane coded shallower
@@ -354,7 +353,6 @@ impl VideoDecoder for H264Decoder {
         self.threads < h264_threads()
     }
     fn set_draft(&mut self, on: bool) {
-        self.draft = on;
         self.dec.set_draft(on);
     }
     fn is_disposable(&self, sample: &[u8]) -> bool {
