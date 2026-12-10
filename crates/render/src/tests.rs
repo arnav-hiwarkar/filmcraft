@@ -447,6 +447,211 @@ fn draft_reduced_resolution_plans_carry_decimated_yuv() {
     }
 }
 
+/// Record source lookups as well as calls to the overlay's decoder. A covered source should
+/// never be opened, even if its frames would already be cached.
+struct RecordingSources {
+    map: SourceMap,
+    asked: std::sync::Mutex<Vec<ItemId>>,
+}
+
+impl SourceProvider for RecordingSources {
+    fn source(&self, item: ItemId) -> Option<SharedSource> {
+        self.asked.lock().unwrap().push(item);
+        self.map.source(item)
+    }
+}
+
+struct CoverSource {
+    inner: SharedSource,
+    picture: Option<filmcraft_frame::VideoFrame>,
+    offline: bool,
+    frames: std::sync::Mutex<Vec<Tick>>,
+}
+
+impl MediaSource for CoverSource {
+    fn info(&self) -> &filmcraft_media::MediaInfo {
+        self.inner.info()
+    }
+
+    fn video_frame(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<filmcraft_frame::VideoFrame>> {
+        self.frames.lock().unwrap().push(req.time);
+        if let Some(frame) = &self.picture {
+            return Ok(Arc::new(frame.clone()));
+        }
+        Err(filmcraft_media::MediaError::Decode("bad cutaway frame".into()))
+    }
+
+    fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+        self.inner.audio(start, frames, sample_rate)
+    }
+
+    fn is_offline_slate(&self) -> bool {
+        self.offline
+    }
+}
+
+fn occlusion_scene() -> (Project, ItemId, ItemId, ItemId, SourceMap) {
+    let (mut p, red, under, seq, mut map) = setup();
+    let source = GeneratorSource::new(Generator::ColorMatte { color: [0.0, 0.0, 1.0, 1.0] }, 320, 180, FrameRate::FPS_24, Tick(10 * TICKS_PER_SECOND));
+    let ItemKind::Media(media) = &mut p.item_mut(under).unwrap().kind else { panic!("media item") };
+    media.media = MediaRef::Generator(source.generator.clone());
+    media.info = source.info().clone();
+    map.0.insert(under, Arc::new(source));
+    place(&mut p, seq, 0, under, 0, 48);
+    (p, red, under, seq, map)
+}
+
+#[test]
+fn opaque_cutaway_skips_source_requests_in_current_and_prefetch_plans() {
+    let (mut p, red, under, seq, mut map) = occlusion_scene();
+    let ItemKind::Media(media) = &mut p.item_mut(red).unwrap().kind else { panic!("media item") };
+    media.media = MediaRef::File { path: "generated-cutaway.mov".into() };
+    place(&mut p, seq, 1, red, 10, 10);
+    let rate = FrameRate::FPS_24;
+    let matte = GeneratorSource::new(Generator::BlackVideo, 320, 180, rate, Tick(10 * TICKS_PER_SECOND));
+    let picture = YuvSource(matte).video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
+    let cover = Arc::new(CoverSource { inner: map.0[&red].clone(), picture: Some((*picture).clone()), offline: false, frames: Default::default() });
+    map.0.insert(red, cover.clone());
+    let sources = RecordingSources { map, asked: Default::default() };
+    let opts = RenderOptions::default();
+    let plan_at = |f| plan::plan_frame(&p, seq, rate.tick_of(f), opts, plan::DeviceCaps::ALL, &sources);
+
+    // SequencePlan jobs use the same planner on demand and at future ticks. Forward prefetch
+    // passes its lead time as the decoder's catch-up margin.
+    for (f, lead) in [(12, None), (16, Some(rate.tick_of(4))), (19, Some(rate.tick_of(7))), (20, Some(rate.tick_of(8)))] {
+        cover.frames.lock().unwrap().clear();
+        let plan = filmcraft_media::cancel::with_catch_up(lead, || plan_at(f));
+        let covered = f < 20;
+        let wanted = if covered { red } else { under };
+        assert_eq!(std::mem::take(&mut *sources.asked.lock().unwrap()), [wanted], "frame {f}");
+        assert_eq!(cover.frames.lock().unwrap().len(), usize::from(covered), "frame {f}");
+        let got = plan::execute_cpu(&plan);
+        let reference = render_sequence(&p, seq, rate.tick_of(f), opts, &sources.map);
+        assert_eq!(got.over_black_with_alpha_rgba8(), reference.over_black_with_alpha_rgba8(), "frame {f}");
+    }
+}
+
+#[test]
+fn unproven_covers_keep_the_lower_source_and_its_pixels() {
+    for case in [
+        "alpha",
+        "decoded geometry",
+        "opacity",
+        "blend",
+        "mask",
+        "effect",
+        "disabled item",
+        "disabled track",
+        "missing",
+        "decode error",
+        "made offline",
+        "reported slate",
+        "wrapped slate",
+    ] {
+        let (mut p, red, under, seq, mut map) = occlusion_scene();
+        let top = place(&mut p, seq, 1, red, 0, 48);
+        let mut rgba = [255, 0, 0, 255].repeat(320 * 180);
+        match case {
+            "alpha" => rgba[(320 * 90 + 160) * 4 + 3] = 0,
+            "decoded geometry" => rgba.truncate(320 * 90 * 4),
+            _ => {}
+        }
+        let picture = if case == "decode error" {
+            None
+        } else {
+            let height = if case == "decoded geometry" { 90 } else { 180 };
+            Some(filmcraft_frame::VideoFrame::rgba8(320, height, rgba))
+        };
+        let cover = Arc::new(CoverSource { inner: map.0[&red].clone(), picture, offline: case == "reported slate", frames: Default::default() });
+        map.0.insert(red, cover);
+        let s = p.sequence_mut(seq).unwrap();
+        let (_, it) = s.find_item_mut(top).unwrap();
+        match case {
+            "opacity" => it.effect_mut("opacity").unwrap().param_mut("opacity").unwrap().value = ParamValue::Float(50.0),
+            "blend" => {
+                let multiply = filmcraft_project::effect::BLEND_MODES.iter().position(|b| *b == "Multiply").unwrap();
+                it.effect_mut("opacity").unwrap().param_mut("blend").unwrap().value = ParamValue::Choice(multiply as u32);
+            }
+            "mask" => {
+                it.effect_mut("opacity").unwrap().masks.push(filmcraft_project::Mask::new("corner", filmcraft_project::MaskPath::rect(0.0, 0.0, 80.0, 45.0)))
+            }
+            "effect" => {
+                let mut crop = filmcraft_project::find_effect("crop").unwrap().instance();
+                crop.param_mut("left").unwrap().value = ParamValue::Float(50.0);
+                it.effects.push(crop);
+            }
+            "disabled item" => it.enabled = false,
+            "disabled track" => s.video_tracks[1].enabled = false,
+            "missing" => {
+                map.0.remove(&red);
+            }
+            "made offline" | "wrapped slate" => {
+                let ItemKind::Media(media) = &mut p.item_mut(red).unwrap().kind else { panic!("media item") };
+                media.offline = case == "made offline";
+                media.media = MediaRef::File { path: "unavailable.mov".into() };
+            }
+            _ => {}
+        }
+        let sources = RecordingSources { map, asked: Default::default() };
+        let opts = RenderOptions::default();
+        let plan = plan::plan_frame(&p, seq, Tick::ZERO, opts, plan::DeviceCaps::ALL, &sources);
+        assert!(sources.asked.lock().unwrap().contains(&under), "{case} hid the lower source");
+        let got = plan::execute_cpu(&plan);
+        let reference = render_sequence(&p, seq, Tick::ZERO, opts, &sources.map);
+        let max = got.px.iter().zip(&reference.px).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert_eq!((got.w, got.h), (reference.w, reference.h), "{case}");
+        assert!(max < 1e-5, "{case}: max pixel difference {max}");
+    }
+}
+
+#[test]
+fn a_nested_cover_only_skips_sources_in_its_own_scene() {
+    let (mut p, red, under, seq, mut map) = occlusion_scene();
+    let settings = p.sequence(seq).unwrap().settings.clone();
+    let nested = p.new_sequence("nest", settings, 2, 0, None);
+    let outer_media = p.item(under).unwrap().kind.clone();
+    let outer_under = p.add_item("outer underlay", Label::Iris, outer_media, None);
+    map.0.insert(outer_under, map.0[&under].clone());
+    p.sequence_mut(seq).unwrap().video_tracks[0].items[0].item = outer_under;
+    place(&mut p, nested, 0, under, 0, 48);
+    place(&mut p, nested, 1, red, 0, 48);
+    place(&mut p, seq, 1, nested, 0, 48);
+
+    let sources = RecordingSources { map, asked: Default::default() };
+    let opts = RenderOptions::default();
+    let plan = plan::plan_frame(&p, seq, Tick::ZERO, opts, plan::DeviceCaps::ALL, &sources);
+    assert_eq!(*sources.asked.lock().unwrap(), [outer_under, red]);
+    assert_eq!(plan::execute_cpu(&plan).px, render_sequence(&p, seq, Tick::ZERO, opts, &sources.map).px);
+}
+
+#[test]
+fn a_cover_feeds_an_adjustment_and_preserves_whole_frame_cpu_fallback() {
+    let (mut p, red, under, old_seq, map) = occlusion_scene();
+    let settings = p.sequence(old_seq).unwrap().settings.clone();
+    let seq = p.new_sequence("adjusted cutaway", settings, 3, 0, None);
+    let rate = FrameRate::FPS_24;
+    let adjustment =
+        p.add_item("Adjustment Layer", Label::Lavender, ItemKind::AdjustmentLayer { width: 320, height: 180, rate, duration: rate.tick_of(48) }, None);
+    place(&mut p, seq, 0, under, 0, 48);
+    place(&mut p, seq, 1, red, 0, 48);
+    let adjustment_clip = place(&mut p, seq, 2, adjustment, 0, 48);
+    let (_, item) = p.sequence_mut(seq).unwrap().find_item_mut(adjustment_clip).unwrap();
+    item.effects.insert(0, filmcraft_project::find_effect("invert").unwrap().instance());
+
+    let sources = RecordingSources { map, asked: Default::default() };
+    let opts = RenderOptions::default();
+    let reference = render_sequence(&p, seq, Tick::ZERO, opts, &sources.map).over_black_with_alpha_rgba8();
+    let plan = plan::plan_frame(&p, seq, Tick::ZERO, opts, plan::DeviceCaps::ALL, &sources);
+    assert!(matches!(plan, plan::FramePlan::Composite { .. }));
+    assert_eq!(std::mem::take(&mut *sources.asked.lock().unwrap()), [red]);
+    assert_eq!(plan::execute_cpu(&plan).over_black_with_alpha_rgba8(), reference);
+
+    let fallback = plan::plan_frame(&p, seq, Tick::ZERO, opts, plan::DeviceCaps::NONE, &sources);
+    assert!(matches!(fallback, plan::FramePlan::Image(_)));
+    assert!(sources.asked.lock().unwrap().contains(&under));
+    assert_eq!(plan::execute_cpu(&fallback).over_black_with_alpha_rgba8(), reference);
+}
+
 /// A damaged project can hold a multi-camera clip whose angle is the clip itself. Planning and
 /// rendering its frame must end: the plan's multi-camera shortcut used to recurse until the stack
 /// overflowed.

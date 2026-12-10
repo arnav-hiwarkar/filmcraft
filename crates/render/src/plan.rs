@@ -19,10 +19,10 @@
 
 use std::sync::Arc;
 
-use filmcraft_frame::VideoFrame;
+use filmcraft_frame::{PixelData, VideoFrame};
 use filmcraft_geom::Affine;
 use filmcraft_media::FrameRequest;
-use filmcraft_project::{ItemId, ItemKind, Project, Sequence, TrackItem};
+use filmcraft_project::{ItemId, ItemKind, MediaRef, Project, Sequence, TrackItem};
 use filmcraft_time::Tick;
 
 use crate::gpufx::FxOp;
@@ -407,13 +407,61 @@ fn push_adjustment(sc: Scene, item: &TrackItem, out: &mut PlanStack) {
 /// Push the layers of every video track of the scene's sequence at its time, bottom track first
 /// (the sequence must be [`layered_at`] that time).
 fn push_tracks(sc: Scene, layers: &mut PlanStack) {
+    if layers.exhausted {
+        return;
+    }
     let Scene { project, seq, t, opts, .. } = sc;
     let (w, h) = output_size(seq, opts.scale);
-    for tr in &seq.video_tracks {
+    let tracks = seq.video_tracks.iter().enumerate().filter(|(_, tr)| tr.enabled);
+    let Some((first, _)) = tracks.clone().find(|(_, tr)| tr.transitions.iter().any(|x| x.range().contains(t)) || tr.item_at(t).is_some_and(|i| i.enabled))
+    else {
+        return;
+    };
+
+    // Inspect possible covers top-down, then emit in compositing order. Keep each probe's
+    // result (including a missing picture) so we use the same decode to decide and to draw.
+    // The cutoff skips tracks of this scene only. A flattened nest shares its parent's stack.
+    let mut probed = Vec::new();
+    let mut start = first;
+    for (idx, tr) in tracks.clone().rev().take_while(|(idx, _)| *idx > first) {
+        if probed.len() == MAX_PLAN_LAYERS {
+            break;
+        }
+        if tr.transitions.iter().any(|x| x.range().contains(t)) {
+            continue;
+        }
+        let Some(item) = tr.item_at(t).filter(|i| i.enabled) else { continue };
+        if crate::opacity_blend(item, item.effect_time_at(t)) != (1.0, Blend::Normal)
+            || item.has_opacity_masks()
+            || (opts.effects && item.has_standard_effects())
+            || !project.resolve_media(item.item).is_some_and(|(_, media, _)| !media.offline)
+        {
+            continue;
+        }
+        let mut probe = PlanStack::default();
+        let mut covers = false;
+        push_item(sc, item, 1.0, None, &mut probe, Some(&mut covers));
+        probed.push((idx, probe));
+        if covers {
+            start = idx;
+            break;
+        }
+    }
+
+    for (idx, tr) in tracks.skip_while(|(idx, _)| *idx < start) {
         if layers.exhausted {
             return;
         }
-        if !tr.enabled {
+        if probed.last().is_some_and(|(cached_idx, _)| *cached_idx == idx)
+            && let Some((_, probe)) = probed.pop()
+        {
+            let Some(cached_layers) = probe.into_layers(w, h) else {
+                layers.exhausted = true;
+                return;
+            };
+            for layer in cached_layers {
+                layers.push(layer);
+            }
             continue;
         }
         if let Some(trn) = tr.transitions.iter().find(|x| x.range().contains(t)) {
@@ -428,7 +476,7 @@ fn push_tracks(sc: Scene, layers: &mut PlanStack) {
                     for ((slot, present_side), item) in inputs.iter_mut().zip(&mut present).zip([a, b]) {
                         if let Some(item) = item {
                             let mut input = PlanStack::default();
-                            if push_item(sc, item, 1.0, Some(Blend::Normal), &mut input) {
+                            if push_item(sc, item, 1.0, Some(Blend::Normal), &mut input, None) {
                                 *present_side = Some(item);
                             }
                             let Some(input_layers) = input.into_layers(w, h) else {
@@ -460,16 +508,16 @@ fn push_tracks(sc: Scene, layers: &mut PlanStack) {
                     layers.push(PlanLayer::new(Arc::new(VideoFrame::rgba_f32(1, 1, col.to_vec())), Affine::scale(w as f64, h as f64), 1.0, Blend::Normal));
                     let (it, k) = if p < 0.5 { (a, 1.0 - p * 2.0) } else { (b, (p - 0.5) * 2.0) };
                     if let Some(it) = it {
-                        push_item(sc, it, k, Some(Blend::Normal), layers);
+                        push_item(sc, it, k, Some(Blend::Normal), layers, None);
                     }
                 }
                 _ => {
                     // cross dissolve: A at full, B over it at p (premultiplied over == linear mix when A is opaque)
                     if let Some(it) = a {
-                        push_item(sc, it, 1.0 - if b.is_none() { p } else { 0.0 }, Some(Blend::Normal), layers);
+                        push_item(sc, it, 1.0 - if b.is_none() { p } else { 0.0 }, Some(Blend::Normal), layers, None);
                     }
                     if let Some(it) = b {
-                        push_item(sc, it, p, Some(Blend::Normal), layers);
+                        push_item(sc, it, p, Some(Blend::Normal), layers, None);
                     }
                 }
             }
@@ -485,7 +533,34 @@ fn push_tracks(sc: Scene, layers: &mut PlanStack) {
             }
             continue;
         }
-        push_item(sc, item, 1.0, None, layers);
+        push_item(sc, item, 1.0, None, layers, None);
+    }
+}
+
+/// Only trust placements whose output samples stay inside the source's opaque texel centres.
+fn covers_canvas(layer: &PlanLayer, (w, h): (usize, usize), generated: bool) -> bool {
+    let (fw, fh) = (layer.frame.width as usize, layer.frame.height as usize);
+    let n = fw / w;
+    // With exact power-of-two minification, the CPU's box prefilter stops at the output
+    // size. Odd dimensions and upscales can sample the CPU's transparent border.
+    if layer.opacity != 1.0
+        || layer.blend != Blend::Normal
+        || !n.is_power_of_two()
+        || n > 16
+        || fw != w * n
+        || h.checked_mul(n) != Some(fh)
+        || (n > 1 && w.min(h) < 2)
+        || layer.matrix != Affine::scale(1.0 / n as f64, 1.0 / n as f64)
+    {
+        return false;
+    }
+    match &layer.frame.data {
+        PixelData::Yuv8 { alpha: None, .. } | PixelData::Yuv16 { alpha: None, .. } => true,
+        PixelData::RgbaF32(px) => fw.checked_mul(fh).and_then(|n| n.checked_mul(4)) == Some(px.len()) && px.chunks_exact(4).all(|p| p[3] == 1.0),
+        // File readers can return an opaque RGBA8 slate when a frame cannot be read. Some
+        // provider wrappers don't expose that as an error or through is_offline_slate().
+        PixelData::Rgba8(px) if generated => fw.checked_mul(fh).and_then(|n| n.checked_mul(4)) == Some(px.len()) && px.chunks_exact(4).all(|p| p[3] == u8::MAX),
+        _ => false,
     }
 }
 
@@ -523,7 +598,8 @@ struct Scene<'a> {
 /// Push the layer(s) of `item` and report whether it has a clip image. A wholly transparent
 /// Graphic or nested sequence can have an image without contributing any planned layers.
 /// `blend` overrides the clip's mode when drawing it in isolation for a transition.
-fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blend>, out: &mut PlanStack) -> bool {
+/// A track probe may prove coverage only from a directly composited, successfully decoded frame.
+fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blend>, out: &mut PlanStack, covers: Option<&mut bool>) -> bool {
     let Scene { project, seq, t, opts, caps, sources, nest } = sc;
     if out.exhausted {
         return false;
@@ -549,7 +625,7 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
         // Inside the nested sequence the angle's clip is composited onto an empty canvas, where
         // every mode but Dissolve is Normal; the multicam clip's own mode then applies to it.
         if let Some(inner) = tr.item_at(ft).filter(|i| i.enabled) {
-            push_item(Scene { seq: nested, t: ft, nest: nest + 1, ..sc }, inner, extra_opacity * op, Some(bl), out);
+            push_item(Scene { seq: nested, t: ft, nest: nest + 1, ..sc }, inner, extra_opacity * op, Some(bl), out, None);
         }
         return true;
     }
@@ -658,7 +734,15 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
                 .then_apply(&motion)
                 .then_apply(&Affine::scale(1.0 / px_scale, 1.0 / px_scale))
                 .then_apply(&quarter_turns(turns, frame.width as f64, frame.height as f64));
-            out.push(PlanLayer { input, ..PlanLayer::new(frame, m, op * extra_opacity, bl) });
+            let layer = PlanLayer { input, ..PlanLayer::new(frame, m, op * extra_opacity, bl) };
+            if let Some(covers) = covers
+                && !src.is_offline_slate()
+                && !filmcraft_media::pending::is_set()
+            {
+                let generated = project.resolve_media(item.item).is_some_and(|(_, media, _)| matches!(media.media, MediaRef::Generator(_)));
+                *covers = covers_canvas(&layer, output_size(seq, opts.scale), generated);
+            }
+            out.push(layer);
             return true;
         }
     }
