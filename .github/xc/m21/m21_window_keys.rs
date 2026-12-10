@@ -1,5 +1,5 @@
 //! Original FilmCraft generator fixture for M21. It measures keys without rendering or opening media.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::hint::black_box;
 use std::time::Instant;
@@ -166,6 +166,15 @@ fn fixture(mut seed: u64) -> Result<Fixture> {
 
 type AffectedFrames = Option<(i64, i64)>;
 
+/// What an edit must and must not invalidate, in frames of the edited timeline.
+#[derive(Clone, Copy, Default)]
+struct Expect {
+    /// Frames whose pixels the edit changes: every window overlapping them must get a new key.
+    dependent: AffectedFrames,
+    /// A ripple: windows from `.0` on moved by `.1` frames and must keep their keys.
+    moved: Option<(i64, i64)>,
+}
+
 fn frame_range(item: &TrackItem) -> (i64, i64) {
     (RATE.frame_at(item.start), RATE.frame_at(item.end()))
 }
@@ -198,7 +207,7 @@ impl Edit {
         .into()
     }
 
-    fn apply(&self, f: &Fixture, p: &mut Project) -> Result<AffectedFrames> {
+    fn apply(&self, f: &Fixture, p: &mut Project) -> Result<Expect> {
         let seq = f.sequence;
         let range = match *self {
             Self::Nudge(delta) => {
@@ -256,7 +265,8 @@ impl Edit {
                     }
                 }
                 place(p, seq, (TrackKind::Video, 0), f.insert_source, INSERT_AT, FPS)?;
-                (INSERT_AT, LENGTH + FPS)
+                // Nothing straddles the insert point: only the inserted second is new, the rest moves.
+                return Ok(Expect { dependent: Some((INSERT_AT, INSERT_AT + FPS)), moved: Some((INSERT_AT, FPS)) });
             }
             Self::Relink => {
                 let source = p.item_mut(f.cutaway_source).and_then(|item| item.as_media_mut()).ok_or("missing cutaway source")?;
@@ -265,10 +275,10 @@ impl Edit {
             }
             Self::Display => {
                 p.sequence_mut(seq).ok_or("missing sequence")?.settings.display = TimeDisplay::Frames;
-                return Ok(None);
+                return Ok(Expect::default());
             }
         };
-        Ok(Some(range))
+        Ok(Expect { dependent: Some(range), moved: None })
     }
 }
 
@@ -300,14 +310,69 @@ fn dirty_minimum(before: &[Segment], after: &[Segment], affected: AffectedFrames
     before.iter().filter(|s| overlaps(s, start, end)).count() + after.iter().filter(|s| overlaps(s, start.max(before_end), end)).count()
 }
 
-fn row(name: &str, after: &[Segment], before_keys: &HashSet<&str>, dirty: usize, affected: AffectedFrames, ms: f64) -> Result<Value> {
+/// Window by window, whether the edit invalidated what it must and kept what it must.
+///
+/// * dependent: overlaps the edited frames; must not reuse any earlier key.
+/// * unaffected: the earlier timeline had a window with the same bounds (after undoing a ripple);
+///   must keep that window's key.
+/// * regridded: the edit changed the window's bounds (a trimmed stretch); its frame count is part
+///   of the key, and it must not reuse any earlier key either.
+/// * removed: earlier windows that no window of the edited timeline maps back to.
+fn checks(before: &[Segment], after: &[Segment], expect: Expect) -> Value {
+    let before_keys: HashSet<&str> = before.iter().map(|s| s.hash.as_str()).collect();
+    let before_at: HashMap<(i64, i64), &str> = before.iter().map(|s| ((s.first_frame, s.frames), s.hash.as_str())).collect();
+    let origin = |frame: i64| match expect.moved {
+        Some((from, shift)) if frame >= from + shift => frame - shift,
+        _ => frame,
+    };
+    let overlaps = |s: &Segment| expect.dependent.is_some_and(|(start, end)| start < end && s.first_frame < end && start < s.first_frame + s.frames);
+    let (mut dependent, mut unaffected, mut regridded) = (0, 0, 0);
+    let (mut missed, mut changed) = (Vec::new(), Vec::new());
+    let mut mapped = HashSet::new();
+    for s in after {
+        let earlier = (!overlaps(s)).then(|| before_at.get(&(origin(s.first_frame), s.frames))).flatten();
+        match earlier {
+            Some(&old) => {
+                unaffected += 1;
+                mapped.insert((origin(s.first_frame), s.frames));
+                if old != s.hash {
+                    changed.push(s.first_frame);
+                }
+            }
+            None => {
+                if overlaps(s) {
+                    dependent += 1;
+                } else {
+                    regridded += 1;
+                }
+                if before_keys.contains(s.hash.as_str()) {
+                    missed.push(s.first_frame);
+                }
+            }
+        }
+    }
+    let removed = before.iter().filter(|s| !mapped.contains(&(s.first_frame, s.frames)) && !overlaps(s)).count();
+    json!({
+        "dependent_windows": dependent,
+        "dependent_kept_key": missed,
+        "unaffected_windows": unaffected,
+        "unaffected_changed_key": changed,
+        "regridded_windows": regridded,
+        "removed_windows": removed
+    })
+}
+
+fn row(name: &str, before: &[Segment], after: &[Segment], dirty: usize, expect: Expect, ms: f64) -> Result<Value> {
     if after.is_empty() {
         return Err(format!("{name}: empty video segments").into());
     }
+    let before_keys: HashSet<&str> = before.iter().map(|s| s.hash.as_str()).collect();
     let rekeyed: Vec<_> = after.iter().filter(|s| !before_keys.contains(s.hash.as_str())).collect();
     Ok(json!({
         "edit": name,
-        "affected_frames": affected,
+        "affected_frames": expect.dependent,
+        "moved": expect.moved,
+        "checks": checks(before, after, expect),
         "counts": {
             "segments": after.len(),
             "rekeyed": rekeyed.len(),
@@ -333,8 +398,7 @@ fn main() -> Result<()> {
 
     let f = fixture(seed)?;
     let (before, ms) = measure(&f.project, f.sequence, &segments, reps);
-    let before_keys: HashSet<_> = before.iter().map(|s| s.hash.as_str()).collect();
-    let mut rows = vec![row("Unedited", &before, &before_keys, 0, None, ms)?];
+    let mut rows = vec![row("Unedited", &before, &before, 0, Expect::default(), ms)?];
     let edits = [
         Edit::Nudge(-1),
         Edit::Nudge(1),
@@ -351,16 +415,16 @@ fn main() -> Result<()> {
     ];
     for edit in edits {
         let mut p = f.project.clone();
-        let affected = edit.apply(&f, &mut p)?;
+        let expect = edit.apply(&f, &mut p)?;
         let (after, ms) = measure(&p, f.sequence, &segments, reps);
-        rows.push(row(&edit.name(), &after, &before_keys, dirty_minimum(&before, &after, affected), affected, ms)?);
+        rows.push(row(&edit.name(), &before, &after, dirty_minimum(&before, &after, expect.dependent), expect, ms)?);
     }
     let report = json!({
         "inputs": {
             "sha": sha, "seed": seed, "reps": reps, "warmup_calls": 1, "profile": "release", "gpu": false, "key_scheme": scheme,
             "fixture": "M21 generated F1 shape", "width": WIDTH, "height": HEIGHT, "fps": FPS, "frames": LENGTH, "v2_cutaway_frames": CUTAWAY_FRAMES
         },
-        "labels": {"counts": "M", "timing": "M", "affected_frames": "I", "dirty_minimum": "I"},
+        "labels": {"counts": "M", "checks": "M", "timing": "M", "affected_frames": "I", "moved": "I", "dirty_minimum": "I"},
         "rows": rows
     });
     std::fs::write(output, serde_json::to_vec_pretty(&report)?)?;
