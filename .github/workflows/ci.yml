@@ -13,13 +13,13 @@ permissions:
 # Only a label the gate reads may restart the active PR run.
 concurrency:
   group: >-
-    ci-${{ (github.event_name == 'pull_request'
+    ci-${{ github.event_name == 'pull_request'
     && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action)
     || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name))
-    || github.event_name == 'push' && github.ref == 'refs/heads/xc/base')
-    && github.ref || github.run_id }}
-  # Fork only (D48): a newer push to xc/base cancels the older trunk run too (fix forward).
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/xc/base' }}
+    && github.ref || github.event_name == 'push' && github.ref == 'refs/heads/xc/base' && 'xcbase' || github.run_id }}
+  # Fork only (IMPROVER pass 5): xc/base pushes share one group without cancelling, so one trunk run
+  # finishes (and saves the cache) while only the newest push waits.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   many-tests:
