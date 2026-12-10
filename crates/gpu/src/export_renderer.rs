@@ -1089,11 +1089,7 @@ mod tests {
 
     #[test]
     fn export_uploads_do_not_enter_the_monitor_cache() {
-        let Some(mut r) = ExportRenderer::new() else {
-            assert!(std::env::var_os("FILMCRAFT_REQUIRE_GPU").is_none(), "required GPU test could not initialize the export renderer");
-            eprintln!("SKIPPED (gpu export upload cache): no adapter");
-            return;
-        };
+        let Some(mut r) = test_renderer() else { return };
         let (p, seq, sources) = project(false);
         let opts = RenderOptions::default();
         let t = Tick::ZERO;
@@ -1138,21 +1134,12 @@ mod tests {
         }
     }
 
-    fn gpu_or_skip(what: &str) -> Option<ExportRenderer> {
-        let r = ExportRenderer::new();
-        if r.is_none() {
-            assert!(std::env::var_os("FILMCRAFT_REQUIRE_GPU").is_none(), "required GPU test could not initialize the export renderer");
-            eprintln!("SKIPPED ({what}): no adapter");
-        }
-        r
-    }
-
     /// An opaque full-frame cutaway over moving footage (F1's covered span, at 320×180). On the
     /// GPU export path the covered footage is never requested, and the frame's bytes equal the
     /// same frame with the footage's track switched off. Past the cutaway the footage returns.
     #[test]
     fn covered_footage_is_not_requested_and_gpu_export_bytes_match() {
-        let Some(mut r) = gpu_or_skip("gpu covered span") else { return };
+        let Some(mut r) = test_renderer() else { return };
         let rate = filmcraft_time::FrameRate::FPS_24;
         let mut p = Project::new("x");
         let mut m = SourceMap::default();
@@ -1232,7 +1219,7 @@ mod tests {
     /// other frames before must return the same bytes as a fresh renderer exporting that one frame.
     #[test]
     fn alpha_lower_third_export_bytes_match_a_fresh_renderer() {
-        let Some(mut r) = gpu_or_skip("gpu lower third") else { return };
+        let Some(mut r) = test_renderer() else { return };
         let rate = filmcraft_time::FrameRate::FPS_24;
         let (w, h) = (320, 180);
         for premultiplied_float in [false, true] {
