@@ -1,0 +1,94 @@
+name: M21 preview keys
+
+on:
+  pull_request:
+    branches: ['xc/**']
+    paths:
+      - '.github/xc/m21/**'
+      - '.github/workflows/xc-m21.yml'
+      - 'crates/render/src/preview.rs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m21-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  m21:
+    if: >-
+      github.repository == 'arnav-hiwarkar/filmcraft'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      # P0-FC-CLEAN at the P2-FC-PREVIEW branch point, with the old two-argument API.
+      BASE_SHA: a20bda8e91b814d75325015396fce72c2324783b
+      M21_SEED: 21
+      M21_REPS: 9
+      CARGO_INCREMENTAL: 0
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Check out head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - name: Check out the whole-clip baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: m21-base
+          persist-credentials: false
+      - name: Set up Rust and dependencies
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          cache-job: gate
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+            libasound2-dev libvulkan1
+      - name: Check report gate controls
+        run: python3 -m unittest discover -s .github/xc/m21
+      - name: Build the two examples
+        shell: bash
+        run: |
+          example=crates/render/examples/m21_window_keys.rs
+          mkdir -p "$(dirname "$example")" "m21-base/$(dirname "$example")"
+          cp .github/xc/m21/m21_window_keys.rs "$example"
+
+          # Keep the entire measurement identical apart from the video_segments adapter.
+          sed 's/^    let (scheme, segments) = .*/    let (scheme, segments) = ("whole-clip", bind((), |p, s, _| preview::video_segments(p, s)));/' \
+            "$example" > "m21-base/$example"
+
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          FILMCRAFT_BUILD_SHA="$HEAD_SHA" cargo build --locked --release -p filmcraft-render --example m21_window_keys
+          cp "$CARGO_TARGET_DIR/release/examples/m21_window_keys" "$RUNNER_TEMP/m21-head"
+          (
+            cd m21-base
+            FILMCRAFT_BUILD_SHA="$BASE_SHA" cargo build --locked --release -p filmcraft-render --example m21_window_keys
+          )
+          cp "$CARGO_TARGET_DIR/release/examples/m21_window_keys" "$RUNNER_TEMP/m21-base"
+      - name: Measure head, base, and head again
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/m21-head" "$HEAD_SHA" "$M21_SEED" "$M21_REPS" "$RUNNER_TEMP/m21-head-1.json"
+          "$RUNNER_TEMP/m21-base" "$BASE_SHA" "$M21_SEED" "$M21_REPS" "$RUNNER_TEMP/m21-base.json"
+          "$RUNNER_TEMP/m21-head" "$HEAD_SHA" "$M21_SEED" "$M21_REPS" "$RUNNER_TEMP/m21-head-2.json"
+
+          python3 .github/xc/m21/report.py \
+            "$RUNNER_TEMP/m21-head-1.json" "$RUNNER_TEMP/m21-base.json" "$RUNNER_TEMP/m21-head-2.json" \
+            "$RUNNER_TEMP/m21-result.md" "$GITHUB_STEP_SUMMARY"
+      - name: Upload M21 evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: m21-preview-keys
+          path: ${{ runner.temp }}/m21-result.md
