@@ -26,3 +26,7 @@ thiserror = { workspace = true }
 roxmltree = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
+
+[package.metadata.craft]
+# Relative-path fixtures can name any crate directory.
+reads = ["crates"]
