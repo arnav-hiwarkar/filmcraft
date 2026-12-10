@@ -54,7 +54,9 @@ fn media(name: &str, generator: Generator) -> MediaClip {
         markers: Vec::new(),
         offline: false,
         proxy: None,
+        proxy_made_from: None,
         identity: None,
+        last_read: None,
     }
 }
 

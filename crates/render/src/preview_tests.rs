@@ -453,7 +453,7 @@ fn whole_clip_readers_and_unknown_effects_rekey_every_window() {
 
 fn media_mut(p: &mut Project, item: ItemId) -> &mut MediaClip {
     match &mut p.item_mut(item).unwrap().kind {
-        ItemKind::Media(m) => &mut **m,
+        ItemKind::Media(m) => m,
         _ => panic!("not media"),
     }
 }
