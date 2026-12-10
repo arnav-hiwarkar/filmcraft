@@ -92,12 +92,6 @@ pub struct Segment {
     pub clips: Vec<ClipId>,
 }
 
-impl Segment {
-    pub fn contains_frame(&self, f: i64) -> bool {
-        f >= self.first_frame && f < self.first_frame + self.frames
-    }
-}
-
 /// First frame whose start is at or after `t`.
 fn frame_ceil(rate: FrameRate, t: Tick) -> i64 {
     let f = rate.frame_at(t);
@@ -173,12 +167,7 @@ pub fn video_segments(project: &Project, seq_id: ItemId) -> Vec<Segment> {
                     clips.push(it.id);
                 }
                 Layer::Transition(ti, x, a, b) => {
-                    let mut xc = (*x).clone();
-                    xc.id = Default::default();
-                    xc.start -= t;
-                    xc.from = None;
-                    xc.to = None;
-                    h.json(&("transition", ti, &xc));
+                    h.json(&("transition", ti, &transition_key(x, t, false)));
                     for side in [a, b] {
                         match side {
                             Some(it) => {
@@ -212,7 +201,7 @@ pub fn video_segments(project: &Project, seq_id: ItemId) -> Vec<Segment> {
 /// The segment containing frame `f` (segments are sorted and disjoint).
 pub fn segment_at(segments: &[Segment], f: i64) -> Option<&Segment> {
     let i = segments.partition_point(|s| s.first_frame <= f);
-    i.checked_sub(1).map(|i| &segments[i]).filter(|s| s.contains_frame(f))
+    i.checked_sub(1).map(|i| &segments[i]).filter(|s| f < s.first_frame + s.frames)
 }
 
 /// A stretch of sequence audio with constant structure (Render Audio), in sequence samples.
@@ -255,12 +244,7 @@ pub fn audio_segments(project: &Project, seq_id: ItemId) -> Vec<AudioSegment> {
                 continue;
             }
             if let Some(x) = tr.transitions.iter().find(|x| x.range().contains(t)) {
-                let mut xc = x.clone();
-                xc.id = Default::default();
-                xc.start -= t;
-                xc.from = None;
-                xc.to = None;
-                h.json(&("transition", ti, &xc));
+                h.json(&("transition", ti, &transition_key(x, t, false)));
                 for side in [x.from, x.to] {
                     match side.and_then(|id| tr.item(id)).filter(|i| i.enabled) {
                         Some(it) => {
@@ -281,6 +265,19 @@ pub fn audio_segments(project: &Project, seq_id: ItemId) -> Vec<AudioSegment> {
         }
     }
     out
+}
+
+/// A transition as it affects pixels: without its id, with its start relative to `origin`, and
+/// without its sides unless `sides` (callers that hash each side drop them).
+fn transition_key(x: &Transition, origin: Tick, sides: bool) -> Transition {
+    let mut xc = x.clone();
+    xc.id = Default::default();
+    xc.start -= origin;
+    if !sides {
+        xc.from = None;
+        xc.to = None;
+    }
+    xc
 }
 
 fn prints_time(it: &TrackItem) -> bool {
@@ -339,9 +336,7 @@ fn hash_source(h: &mut Fnv128, project: &Project, id: ItemId, kind: TrackKind, d
                         hash_item(h, project, it, Tick::ZERO, kind, depth + 1);
                     }
                     for x in &tr.transitions {
-                        let mut xc = x.clone();
-                        xc.id = Default::default();
-                        h.json(&xc);
+                        h.json(&transition_key(x, Tick::ZERO, true));
                     }
                 }
                 return;
@@ -354,9 +349,7 @@ fn hash_source(h: &mut Fnv128, project: &Project, id: ItemId, kind: TrackKind, d
                     hash_item(h, project, it, Tick::ZERO, kind, depth + 1);
                 }
                 for x in &tr.transitions {
-                    let mut xc = x.clone();
-                    xc.id = Default::default();
-                    h.json(&xc);
+                    h.json(&transition_key(x, Tick::ZERO, true));
                 }
             }
         }
