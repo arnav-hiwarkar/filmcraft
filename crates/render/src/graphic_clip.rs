@@ -1084,6 +1084,31 @@ mod raster_cache_tests {
         assert_cache_accounting(&cache.lock().unwrap());
     }
 
+    /// A title animated half across each canvas edge in turn, with sub-pixel and whole-pixel
+    /// steps: every frame's raster and composited pixels equal the uncached raster, and the
+    /// cache-owned bytes stay within a budget of two full rasters.
+    #[test]
+    fn title_moving_across_every_canvas_edge_matches_uncached_pixels_within_budget() {
+        let layer = new_text_layer("Title", Vec2::new(0.0, 0.0), 18.0);
+        let spec = eval_layer(&layer, Tick::ZERO, (96, 64)).unwrap();
+        let [x0, y0, x1, y1] = layer_local_bounds(&spec);
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let (w, h) = (CANVAS.0 as f32, CANVAS.1 as f32);
+        let centre = [w / 2.0 - cx, h / 2.0 - cy];
+        let budget = 2 * raster_layer(&spec, &[1.0, 0.0, 0.0, 1.0, centre[0], centre[1]], CANVAS.0, CANVAS.1).unwrap().img.px.capacity() * size_of::<f32>();
+        let cache = Mutex::new(RasterCache::new(budget));
+
+        // Text centred on the left, top, right and bottom edge.
+        let edges = [[-cx, centre[1]], [centre[0], -cy], [w - cx, centre[1]], [centre[0], h - cy]];
+        for [ex, ey] in edges {
+            for (dx, dy) in [(0.25, 0.25), (1.25, 0.25), (0.25, 1.25), (-0.75, -0.75), (0.6, 0.35)] {
+                let m = [1.0, 0.0, 0.0, 1.0, ex + dx, ey + dy];
+                assert_matches_original(&cache, &spec, &m);
+                assert_cache_accounting(&cache.lock().unwrap());
+            }
+        }
+    }
+
     fn raster_with_capacity(capacity: usize) -> Arc<LayerRaster> {
         let mut px = Vec::with_capacity(capacity);
         px.extend([0.0; 4]);
