@@ -69,6 +69,8 @@ jobs:
   avfoundation:
     name: AVFoundation decode + verdict (macOS)
     needs: export
+    # D37 Linux-only: the AVFoundation decode runs on the operator's Mac from the m10-linux artifact (D45/D49).
+    if: vars.XC_LINUX_ONLY != '1'
     runs-on: macos-15
     timeout-minutes: 20
     steps:
