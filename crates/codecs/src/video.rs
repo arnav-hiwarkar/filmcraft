@@ -232,41 +232,69 @@ pub fn mjpeg_factory(e: &SampleEntry) -> Option<Result<Box<dyn VideoDecoder>>> {
     matches!(e.codec, CodecConfig::Jpeg { .. }).then(|| Ok(Box::new(MjpegDecoder) as Box<dyn VideoDecoder>))
 }
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 /// Our pure-Rust H.264 decoder (4:2:0 and 4:2:2, 8 to 10 bits; frame-threaded).
 pub struct H264Decoder {
     avcc: Vec<u8>,
     dec: craft_video::h264::decode::Decoder,
     length_size: usize,
-    /// Worker threads (a background decoder gets fewer).
+    // Fields drop in declaration order, so the inner decoder drops before releasing its slot.
+    workers: H264WorkerReservation,
+}
+
+static LIVE_H264_DECODERS: AtomicUsize = AtomicUsize::new(0);
+
+struct H264WorkerReservation {
+    live: &'static AtomicUsize,
     threads: usize,
+    background_limited: bool,
+}
+
+impl H264WorkerReservation {
+    fn for_open() -> Self {
+        Self::reserve(&LIVE_H264_DECODERS, h264_threads(), filmcraft_media::cancel::background(), cfg!(target_arch = "wasm32"))
+    }
+
+    fn reserve(live: &'static AtomicUsize, budget: usize, background: bool, single_threaded: bool) -> Self {
+        // Include this open in the snapshot. The counter shares no decoder state.
+        let count = live.fetch_add(1, Ordering::Relaxed) + 1;
+        let foreground_threads = if single_threaded { 1 } else { (budget / count).max(2) };
+        let threads = if background { foreground_threads.min(BACKGROUND_H264_THREADS) } else { foreground_threads };
+        Self { live, threads, background_limited: threads < foreground_threads }
+    }
+}
+
+impl Drop for H264WorkerReservation {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl H264Decoder {
-    /// The worker threads for a decoder made now.
-    fn threads_now() -> usize {
-        if filmcraft_media::cancel::background() { BACKGROUND_H264_THREADS.min(h264_threads()) } else { h264_threads() }
-    }
-
-    fn make_inner(avcc: &[u8], threads: usize) -> Result<craft_video::h264::decode::Decoder> {
-        let mut dec = craft_video::h264::decode::Decoder::with_threads(threads);
-        if !avcc.is_empty() {
-            dec.configure_avcc(avcc).map_err(h264_error)?;
-        }
-        Ok(dec)
-    }
-
     pub fn new(avcc: Vec<u8>) -> Result<Self> {
         recycle_h264_planes();
-        let threads = Self::threads_now();
-        let dec = Self::make_inner(&avcc, threads)?;
-        let length_size = avcc_length_size(&avcc);
-        Ok(Self { avcc, dec, length_size, threads })
+        Self::open_avcc(avcc, H264WorkerReservation::for_open())
     }
+
+    fn open_avcc(avcc: Vec<u8>, workers: H264WorkerReservation) -> Result<Self> {
+        let mut dec = craft_video::h264::decode::Decoder::with_threads(workers.threads);
+        if !avcc.is_empty() {
+            dec.configure_avcc(&avcc).map_err(h264_error)?;
+        }
+        let length_size = avcc_length_size(&avcc);
+        Ok(Self { avcc, dec, length_size, workers })
+    }
+
     /// A decoder for Annex B byte-stream samples (start codes, in-band parameter sets: MXF, TS).
     pub fn annexb() -> Self {
         recycle_h264_planes();
-        let threads = Self::threads_now();
-        Self { avcc: Vec::new(), dec: craft_video::h264::decode::Decoder::with_threads(threads), length_size: 0, threads }
+        Self::open_annexb(H264WorkerReservation::for_open())
+    }
+
+    fn open_annexb(workers: H264WorkerReservation) -> Self {
+        let dec = craft_video::h264::decode::Decoder::with_threads(workers.threads);
+        Self { avcc: Vec::new(), dec, length_size: 0, workers }
     }
     /// A decoded picture as a frame: 8-bit pictures as [`PixelData::Yuv8`], deeper ones as
     /// [`PixelData::Yuv16`] at the larger of the luma and chroma depths (a plane coded shallower
@@ -350,7 +378,7 @@ impl VideoDecoder for H264Decoder {
         "FilmCraft H.264"
     }
     fn thread_limited(&self) -> bool {
-        self.threads < h264_threads()
+        self.workers.background_limited
     }
     fn set_draft(&mut self, on: bool) {
         self.dec.set_draft(on);
@@ -381,7 +409,8 @@ fn recycle_h264_planes() {
     craft_video::h264::decode::set_plane_allocator(filmcraft_frame::pool::take_u8);
 }
 
-/// Worker threads each H.264 decoder uses (frame threading; 1 on wasm).
+/// H.264 worker budget for diagnostics: up to 16 native workers, or 1 on wasm.
+/// Each decoder selects its own allocation at open based on live decoders and background mode.
 pub fn h264_threads() -> usize {
     craft_video::h264::decode::default_threads()
 }
@@ -390,6 +419,70 @@ pub fn h264_factory(e: &SampleEntry) -> Option<Result<Box<dyn VideoDecoder>>> {
     match &e.codec {
         CodecConfig::Avc(a) => Some(H264Decoder::new(a.to_bytes()).map(|d| Box::new(d) as Box<dyn VideoDecoder>)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod h264_worker_tests {
+    use super::{AtomicUsize, H264Decoder, H264WorkerReservation, Ordering, VideoDecoder};
+
+    #[test]
+    fn native_worker_allocation_divides_the_budget_and_floors_it_at_two() {
+        static LIVE: AtomicUsize = AtomicUsize::new(0);
+        let first = H264WorkerReservation::reserve(&LIVE, 6, false, false);
+        let second = H264WorkerReservation::reserve(&LIVE, 6, false, false);
+        let _third = H264WorkerReservation::reserve(&LIVE, 6, false, false);
+        let fourth = H264WorkerReservation::reserve(&LIVE, 6, false, false);
+        assert_eq!(first.threads, 6);
+        assert_eq!(second.threads, first.threads / 2);
+        assert_eq!(fourth.threads, 2);
+    }
+
+    #[test]
+    fn both_stream_formats_hold_their_reservations_until_drop() {
+        static LIVE: AtomicUsize = AtomicUsize::new(0);
+        let annexb = H264Decoder::open_annexb(H264WorkerReservation::reserve(&LIVE, 16, false, true));
+        // Synthetic avcC header with four-byte lengths and no parameter sets.
+        let avcc = vec![1, 66, 0, 30, 0xff, 0xe0, 0];
+        let avcc = H264Decoder::open_avcc(avcc, H264WorkerReservation::reserve(&LIVE, 16, false, true)).expect("valid avcC header");
+        assert_eq!(LIVE.load(Ordering::Relaxed), 2);
+        drop(annexb);
+        assert_eq!(LIVE.load(Ordering::Relaxed), 1);
+        drop(avcc);
+        assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn malformed_avcc_releases_its_reservation() {
+        static LIVE: AtomicUsize = AtomicUsize::new(0);
+        let _annexb = H264Decoder::open_annexb(H264WorkerReservation::reserve(&LIVE, 16, false, true));
+        let invalid = H264Decoder::open_avcc(vec![1], H264WorkerReservation::reserve(&LIVE, 16, false, true));
+        assert!(invalid.is_err());
+        assert_eq!(LIVE.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn monitor_reopens_only_decoders_throttled_for_background_work() {
+        static LIVE: AtomicUsize = AtomicUsize::new(0);
+        let background = H264Decoder::open_annexb(H264WorkerReservation::reserve(&LIVE, 8, true, false));
+        assert!(background.thread_limited());
+
+        // Promotion can open the replacement while the retiring decoder is still live.
+        let foreground = H264Decoder::open_annexb(H264WorkerReservation::reserve(&LIVE, 8, false, false));
+        assert!(foreground.workers.threads < 8);
+        assert!(!foreground.thread_limited());
+
+        let already_small = H264Decoder::open_annexb(H264WorkerReservation::reserve(&LIVE, 8, true, false));
+        assert!(!already_small.thread_limited());
+    }
+
+    #[test]
+    fn wasm_allocates_one_worker_even_in_background() {
+        static LIVE: AtomicUsize = AtomicUsize::new(0);
+        let _foreground = H264WorkerReservation::reserve(&LIVE, 16, false, true);
+        let background = H264WorkerReservation::reserve(&LIVE, 16, true, true);
+        assert_eq!(background.threads, 1);
+        assert!(!background.background_limited);
     }
 }
 
