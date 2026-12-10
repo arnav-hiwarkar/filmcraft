@@ -25,3 +25,6 @@ sha2 = "0.10"
 
 [dev-dependencies]
 filmcraft-time = { workspace = true }
+
+[package.metadata.craft]
+reads = ["docs/project-files.md"]

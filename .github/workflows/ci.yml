@@ -1,31 +1,112 @@
 name: CI
 
-# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions.
 on:
   push:
-    branches: [main]
+    branches: [xc/base]
   pull_request:
+    branches: ['xc/**']
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
+    inputs:
+      cold:
+        description: Run the full gate without restoring the workspace cache
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end.
+# Labels this workflow ignores must never cancel a build.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: >-
+    ci-${{ github.event_name == 'pull_request'
+    && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || github.event.label.name == 'full-ci')
+    && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  many-tests:
+    if: >-
+      github.event_name == 'pull_request'
+      && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || github.event.label.name == 'full-ci')
+    uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
+    with:
+      label: full-ci
+      paths: |
+        crates/*
+        apps/*/Cargo.toml
+        xtask/*
+        Cargo.toml
+        Cargo.lock
+        rust-toolchain*
+        .cargo/*
+        .config/*
+        .github/*
+
   gate:
-    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    needs: many-tests
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.many-tests.result != 'skipped') }}
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
-      # Same craft-fonts commit as release.yml.
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       timeout-minutes: 120
-      linux-env: FILMCRAFT_REQUIRE_GPU=1
+      # The shared selector checks declared file reads and includes reverse dependencies.
+      # AutoCraft train cars test their entire prospective main tree.
+      select-tests: >-
+        ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'integration-')
+        && !startsWith(github.head_ref, 'xc/integration-') }}
+      test-shards: >-
+        ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'integration-')
+        || startsWith(github.head_ref, 'xc/integration-') || needs.many-tests.outputs.matched != 'false') && 4 || 0 }}
+      command: bash .github/ci/test.sh
+      shard-command: bash .github/ci/test.sh
+      lint-command: |
+        cargo fmt --check
+        cargo clippy --workspace --all-targets --locked -- -D warnings
+        cargo xtask layers
+        cargo xtask assets
+        cargo xtask wasm
+      dev-strip: true
+      dev-debug: "0"
+      cache-workspace-crates: true
+      cache-max-size: "6"
+      # The fork keeps main as its default branch. A manual run on xc/base seeds
+      # the cache shared by PRs that target it. PR builds never write that cache.
+      cache-save-on-dispatch: ${{ github.ref == 'refs/heads/xc/base' }}
+      cold-build: ${{ github.event_name == 'workflow_dispatch' && inputs.cold }}
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libasound2-dev libvulkan1
+      linux-env: FILMCRAFT_REQUIRE_GPU=1
+      env: |
+        ${{ github.event_name == 'pull_request' && 'NEXTEST_PROFILE=ci-retry' || '' }}
+
+  required:
+    name: ci / required
+    needs: gate
+    if: >-
+      ${{ !cancelled() && needs.gate.result != 'cancelled' && needs.gate.result != 'skipped'
+      && needs.gate.outputs.main-ci-turn != 'superseded' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >-
+            *.amazontrust.com:80
+            esm.ubuntu.com:443
+            motd.ubuntu.com:443
+      - name: Check the gate result
+        env:
+          GATE_RESULT: ${{ needs.gate.result }}
+        run: |
+          if [[ "$GATE_RESULT" != success ]]; then
+            echo "::error::The shared gate concluded $GATE_RESULT."
+            exit 1
+          fi
