@@ -229,6 +229,7 @@ fn assert_push_transition_export(base: &std::path::Path) {
 #[test]
 fn gpu_export_matches_cpu_and_counts() {
     let Some(_) = filmcraft_gpu::ExportRenderer::new() else {
+        assert!(std::env::var_os("FILMCRAFT_REQUIRE_GPU").is_none(), "required GPU test could not initialize the export renderer");
         eprintln!("SKIPPED (gpu export pipeline): no adapter");
         return;
     };

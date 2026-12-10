@@ -59,3 +59,6 @@ winsafe = { version = "0.0.29", features = ["user", "shell"] }
 # GhostBSD ships a PulseAudio server.
 [target.'cfg(target_os = "freebsd")'.dependencies]
 cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1", features = ["pulseaudio"] }
+
+[package.metadata.craft]
+reads = ["assets/app-icon"]
