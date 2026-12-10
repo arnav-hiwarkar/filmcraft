@@ -18,11 +18,22 @@
 //! - `ico <out.ico> <in.png>…`: pack PNGs into a Windows `.ico` (used by `packaging/icons.sh`).
 //! - `i18n-report`: print the interface strings each language's catalog lacks (they show in
 //!   English). It never fails.
+//! - `test-binaries`: every crate's integration tests are one binary, `tests/it/main.rs`
+//!   (`test_binaries.rs`).
 //! - `ci`: fmt check, clippy -D warnings, tests (`cargo nextest run` when installed) and doctests,
-//!   the i18n report, layers, assets, wasm.
+//!   the i18n report, layers, assets, test binaries, wasm. On CI (`CI` set) the tests run with
+//!   `FILMCRAFT_REQUIRE_GPU=1`, so a runner without a GPU fails the GPU tests instead of skipping.
+//! - `ci --lint` or `ci --tests [--shard K/N]`: CI's lint leg, or one of N test legs' share of the
+//!   tests, following the shared gate's `GATE_TESTS` selection (`ci.rs`). With `RED_CHECK=true`
+//!   the first test leg then runs `red-check` against `HEAD^1`.
+//! - `red-check [--base REV] [--dry-run] [--share-target]`: a bug fix's new or changed tests fail
+//!   on the base tree with the fix left out (`red_check.rs`).
 
+mod ci;
 mod ico;
 mod parity;
+mod red_check;
+mod test_binaries;
 mod version;
 
 use std::process::{Command, ExitCode};
@@ -236,6 +247,7 @@ fn assets() -> Result<(), String> {
 }
 
 fn run(cmd: &mut Command) -> Result<(), String> {
+    cmd.envs(ci::ci_required_env(|k| std::env::var_os(k)));
     eprintln!("$ {cmd:?}");
     let st = cmd.status().map_err(|e| e.to_string())?;
     if st.success() { Ok(()) } else { Err(format!("failed: {cmd:?}")) }
@@ -495,42 +507,12 @@ fn fixtures(only: &[String]) -> Result<(), String> {
     if failed.is_empty() { Ok(()) } else { Err(format!("fixture generation failed in {}", failed.join(", "))) }
 }
 
-fn ci() -> Result<(), String> {
-    let cargo = env!("CARGO");
-    run(Command::new(cargo).args(["fmt", "--check"]))?;
-    run(Command::new(cargo).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))?;
-    let tested = tests();
-    i18n_report(true);
-    tested?;
-    layers()?;
-    assets()?;
-    wasm()
-}
-
-/// Lib, bin and integration tests (examples aren't linked; clippy checked them), then doctests,
-/// which nextest doesn't run.
-fn tests() -> Result<(), String> {
-    let cargo = env!("CARGO");
-    let targets = ["--workspace", "--lib", "--bins", "--tests", "--no-fail-fast"];
-    let nextest = Command::new(cargo).args(["nextest", "--version"]).output().is_ok_and(|o| o.status.success());
-    if nextest {
-        run(Command::new(cargo).args(["nextest", "run"]).args(targets))?;
-    } else {
-        println!("cargo-nextest not found, running cargo test (install: cargo install cargo-nextest --locked)");
-        run(Command::new(cargo).arg("test").args(targets))?;
-    }
-    run(Command::new(cargo).args(["test", "--workspace", "--doc"]))
-}
-
 /// The missing-translations report (`i18n::tests::missing_translations_report` in
 /// `filmcraft-ui-egui`), printed to the log. A missing translation never fails a build, so
-/// neither does this. After `tests`, `workspace` selects the packages and targets the test run
-/// did, so it reuses that build: `-p filmcraft-ui-egui --lib` alone resolves features differently
-/// and recompiled for about 3 minutes.
-fn i18n_report(workspace: bool) {
-    let selection: &[&str] = if workspace { &["--workspace", "--lib", "--bins", "--tests"] } else { &["-p", "filmcraft-ui-egui", "--lib"] };
+/// neither does this. `ci` prints it from the tests' own build instead (`ci.rs`).
+fn i18n_report() {
     let filter = ["--", "--exact", "i18n::tests::missing_translations_report", "--nocapture"];
-    if let Err(e) = run(Command::new(env!("CARGO")).arg("test").args(selection).args(filter)) {
+    if let Err(e) = run(Command::new(env!("CARGO")).args(["test", "-p", "filmcraft-ui-egui", "--lib"]).args(filter)) {
         eprintln!("i18n report not printed: {e}");
     }
 }
@@ -564,9 +546,11 @@ fn main() -> ExitCode {
         "wasm" => wasm(),
         "assets" => assets(),
         "fixtures" => fixtures(&std::env::args().skip(2).collect::<Vec<_>>()),
-        "ci" => ci(),
+        "ci" => ci::main(&std::env::args().skip(2).collect::<Vec<_>>()),
+        "test-binaries" => test_binaries::run(),
+        "red-check" => return red_check::main(&std::env::args().skip(2).collect::<Vec<_>>()),
         "i18n-report" => {
-            i18n_report(false);
+            i18n_report();
             Ok(())
         }
         "bench" => bench(),
@@ -585,7 +569,7 @@ fn main() -> ExitCode {
             ico::run(&rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
         _ => Err(
-            "usage: cargo xtask <layers|assets|wasm|web [--dev] [--serve PORT]|fixtures [crate…]|parity [--area menus|effects|transitions] [--reference FILE] [--out FILE] [--min PERCENT]|ico OUT IN…|version [set X.Y.Z]|ci|bench [args]|bench-playback [args]>"
+            "usage: cargo xtask <layers|assets|wasm|web [--dev] [--serve PORT]|fixtures [crate…]|parity [--area menus|effects|transitions] [--reference FILE] [--out FILE] [--min PERCENT]|ico OUT IN…|version [set X.Y.Z]|test-binaries|red-check [--base REV] [--dry-run] [--share-target]|ci [--lint|--tests [--shard K/N|--shard=K/N]]|bench [args]|bench-playback [args]>"
                 .into(),
         ),
     };

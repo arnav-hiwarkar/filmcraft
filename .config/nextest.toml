@@ -27,3 +27,6 @@ threads-required = "num-test-threads"
 # PR logs show retry-only passes as FLAKY. Main and the manual gate still run once.
 [profile.ci-retry]
 retries = 1
+
+[profile.ci-retry.junit]
+path = "junit.xml"

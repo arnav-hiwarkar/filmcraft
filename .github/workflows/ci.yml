@@ -2,64 +2,29 @@ name: CI
 
 on:
   push:
-    branches: ['xc/**']
+    branches: [main, xc/base]
   pull_request:
-    branches: ['xc/**']
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
-  merge_group:
-    types: [checks_requested]
   workflow_dispatch:
-    inputs:
-      cold:
-        description: Run the full gate without restoring the workspace cache
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
-# Labels this workflow ignores must never cancel a build.
+# Only a label the gate reads may restart the active PR run.
 concurrency:
   group: >-
     ci-${{ github.event_name == 'pull_request'
-    && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || github.event.label.name == 'full-ci')
-    && github.ref
-    || github.event_name == 'push' && github.ref != 'refs/heads/xc/base' && github.ref
-    || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/xc/base') }}
+    && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action)
+    || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name))
+    && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  push-scope:
-    if: github.event_name == 'push' && github.ref != 'refs/heads/xc/base'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      pull-requests: read
-    outputs:
-      covered: ${{ steps.pr.outputs.covered }}
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
-      - name: Check for an open stack pull request
-        id: pr
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # The PR checks its merge commit. A standalone branch still gets a full gate.
-          if covered=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
-            -f state=open -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" \
-            --jq 'any(.[]; .base.ref | startswith("xc/"))'); then
-            echo "covered=$covered" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Could not check for an open pull request. Running the full gate."
-          fi
-
   many-tests:
     if: >-
       github.event_name == 'pull_request'
-      && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || github.event.label.name == 'full-ci')
+      && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action)
+      || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name))
     uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
     with:
       label: full-ci
@@ -75,45 +40,56 @@ jobs:
         .github/*
 
   gate:
-    needs: [many-tests, push-scope]
-    if: >-
-      ${{ !cancelled() && needs.push-scope.outputs.covered != 'true'
-      && (github.event_name != 'pull_request' || needs.many-tests.result != 'skipped') }}
-    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    needs: many-tests
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.many-tests.result != 'skipped') }}
+    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/gate.yml@xc/base
     with:
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       timeout-minutes: 120
-      # The shared selector checks declared file reads and includes reverse dependencies.
-      # AutoCraft train cars test their entire prospective main tree.
+      # The shared selector includes declared readers and reverse dependencies.
+      # AutoCraft train cars run the full gate against the tree headed for the trunk.
       select-tests: >-
         ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'integration-')
         && !startsWith(github.head_ref, 'xc/integration-') }}
       test-shards: >-
         ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'integration-')
         || startsWith(github.head_ref, 'xc/integration-') || needs.many-tests.outputs.matched != 'false') && 4 || 0 }}
-      command: bash .github/ci/test.sh
-      shard-command: bash .github/ci/test.sh
-      lint-command: |
-        cargo fmt --check
-        cargo clippy --workspace --all-targets --locked -- -D warnings
-        cargo xtask layers
-        cargo xtask assets
-        cargo xtask wasm
+      command: |
+        if [ "$RED_CHECK" = true ]; then
+          git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA"
+        fi
+        cargo xtask ci --tests
+      shard-command: |
+        if [ "$GATE_SHARD" = 1 ] && [ "$RED_CHECK" = true ]; then
+          git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA"
+        fi
+        cargo xtask ci --tests --shard "$GATE_SHARD/$GATE_SHARDS"
+      lint-command: cargo xtask ci --lint
       dev-strip: true
       dev-debug: "0"
       cache-workspace-crates: true
       cache-max-size: "6"
-      # The fork keeps main as its default branch. A manual run on xc/base seeds
-      # the cache shared by PRs that target it. PR builds never write that cache.
-      cache-save-on-dispatch: ${{ github.ref == 'refs/heads/xc/base' }}
-      cold-build: ${{ github.event_name == 'workflow_dispatch' && inputs.cold }}
+      cache-save-ref: xc/base
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libasound2-dev libvulkan1
-      linux-env: FILMCRAFT_REQUIRE_GPU=1
+      linux-env: |
+        FILMCRAFT_REQUIRE_GPU=1
+        RED_CHECK=${{ github.event_name == 'pull_request'
+          && !contains(github.event.pull_request.labels.*.name, 'full-ci')
+          && !contains(github.event.pull_request.labels.*.name, 'red-check-exempt')
+          && !startsWith(github.head_ref, 'integration-') && !startsWith(github.head_ref, 'xc/integration-')
+          && (contains(github.event.pull_request.labels.*.name, 'bug')
+          || startsWith(github.event.pull_request.title, 'fix(')
+          || startsWith(github.event.pull_request.title, 'fix:')
+          || startsWith(github.event.pull_request.title, 'fix!:')) }}
       env: |
         ${{ github.event_name == 'pull_request' && 'NEXTEST_PROFILE=ci-retry' || '' }}
+      artifact-name: ${{ github.event_name == 'pull_request' && format('nextest-junit-{0}', github.run_attempt) || '' }}
+      artifact-path: |
+        target/nextest/ci-retry/junit.xml
+        .config/nextest.toml
 
   required:
     name: ci / required
@@ -141,3 +117,86 @@ jobs:
             echo "::error::The shared gate concluded $GATE_RESULT."
             exit 1
           fi
+
+  # Report retry-only passes in the workflow summary. This job never checks out PR code.
+  flaky-report:
+    needs: [gate]
+    # Not when the gate was skipped (a label the gate does not read): there is nothing to record.
+    if: ${{ !cancelled() && needs.gate.result != 'skipped' && (github.event_name == 'pull_request' || github.run_attempt != '1') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+      ATTEMPT: ${{ github.run_attempt }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Download the JUnit
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nextest-junit-${{ github.run_attempt }}-*
+          path: junit
+
+      - name: Find the tests that passed on a retry
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          api="repos/$GH_REPO/actions"
+          # The `<binary>\t<test>` of nextest's status lines `<STATUS> [ 1.2s] (3/9) <binary> <test>` whose
+          # status matches $1, read from a job log without its timestamps and colours.
+          tests() {
+            perl -ne 'BEGIN { $re = shift } s/^\d{4}-\d\d-\d\dT[\d:.]+Z //; s/\e\[[\d;]*m//g;
+              print "$+{bin}\t$+{test}\n" if /^ *(?:$re) \[ *[\d.]+s\] (?:\([^)]*\) )?(?<bin>\S+) (?<test>\S+)/' "$1" | sort -u
+          }
+          # A job's log. Through curl: `gh api` refuses output with terminal escape sequences (nextest's colours).
+          joblog() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/$api/jobs/$1/logs"; }
+          # Records, tab-separated: binary, test, leg, how.
+          : > flaky.tsv
+          gh api "$api/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --paginate --jq '.jobs[] | select(.name | startswith("gate / ")) | select(.conclusion == "success" or .conclusion == "failure") | [.id, .name, .conclusion] | @tsv' > jobs.tsv
+          while IFS=$'\t' read -r id name _; do
+            joblog "$id" > log.txt || { echo "::warning::no log for $name"; continue; }
+            tests 'FLAKY \d+/\d+' < log.txt | awk -v leg="$name" -F'\t' '{ print $1 "\t" $2 "\t" leg "\tnextest retry" }' >> flaky.tsv
+          done < jobs.tsv
+          # No JUnit directory (sharded legs upload none, gate.yml): the log scan above is the record.
+          [ -d junit ] && find junit -name junit.xml -print0 | xargs -0 -r python3 -I -c '
+          import sys, xml.etree.ElementTree as ET
+          for f in sys.argv[1:]:
+              for tc in ET.parse(f).iter("testcase"):
+                  if tc.find("flakyFailure") is not None:
+                      print("\t".join([tc.get("classname", ""), tc.get("name", ""), "JUnit", "nextest retry"]))
+          ' >> flaky.tsv
+          # A re-run attempt: gate legs that failed in the previous attempt and passed in this one.
+          if [ "$ATTEMPT" -gt 1 ]; then
+            gh api "$api/runs/$RUN_ID/attempts/$((ATTEMPT - 1))/jobs" --paginate --jq '.jobs[] | select(.name | startswith("gate / ")) | select(.conclusion == "failure") | [.id, .name] | @tsv' > failed.tsv
+            while IFS=$'\t' read -r id name; do
+              awk -F'\t' -v n="$name" '$2 == n && $3 == "success" { found = 1 } END { exit !found }' jobs.tsv || continue
+              joblog "$id" > log.txt || { echo "::warning::no log for $name (attempt $((ATTEMPT - 1)))"; continue; }
+              # Failed there, minus the tests nextest's own retry passed.
+              tests 'FLAKY \d+/\d+' < log.txt > passed.tsv
+              tests '(?:TRY \d+ )?(?:FAIL|TIMEOUT|SIG[A-Z]+|ABORT)' < log.txt | grep -vxF -f passed.tsv > failed-tests.tsv || true
+              if [ -s failed-tests.tsv ]; then
+                awk -v leg="$name" -v a="$ATTEMPT" -F'\t' '{ print $1 "\t" $2 "\t" leg "\tjob re-run (attempt " a ")" }' failed-tests.tsv >> flaky.tsv
+              else
+                printf -- '-\t%s\t%s\tjob re-run (attempt %s), no test named in the log\n' "$name" "$name" "$ATTEMPT" >> flaky.tsv
+              fi
+            done < failed.tsv
+          fi
+          sort -u -t$'\t' -k1,2 flaky.tsv -o flaky.tsv
+          {
+            echo "### Tests that passed on a retry"
+            if [ -s flaky.tsv ]; then
+              echo "| Binary | Test | Leg | How |"
+              echo "|---|---|---|---|"
+              awk -F'\t' -v t='`' '{ printf "| %s%s%s | %s%s%s | %s | %s |\n", t, $1, t, t, $2, t, $3, $4 }' flaky.tsv
+            else
+              echo "None."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

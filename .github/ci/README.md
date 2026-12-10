@@ -1,23 +1,16 @@
 # FilmCraft fork CI
 
-Use a pull request targeting `xc/base` or the `xc/` branch it stacks on. Read
-`ci / required` for the aggregate Linux result. Platform and packaging checks
-have their own jobs.
+Open a bundle pull request into `xc/base`, or into its parent bundle branch for a
+stack. Read `ci / required` for the aggregate Linux result. Platform and
+packaging checks have their own jobs.
 
-The shared gate selects changed workspace members, declared readers and reverse
-dependencies. A library or build-setup change runs four nextest shards. The
-`full-ci` label, integration cars and pushes to `xc/base` run the whole Linux
-suite. Pushes to other `xc/` branches run the full suite until a fork PR
-covers the branch. Once a PR is open, its affected gate checks the merge
-commit. Nextest logs retry-only passes as `FLAKY`. A labelled `sonar` pull
-request runs separate coverage when the fork has SonarCloud credentials.
+The shared gate selects changed crates, declared file readers and reverse
+dependencies. Library and build-setup changes run four nextest shards. The
+`full-ci` label, integration cars, and pushes to `main` or `xc/base` run the
+whole Linux suite. Only normal post-merge pushes are needed to refresh the
+fork trunk's workspace cache.
 
-After the CI port lands on `xc/base`, seed or refresh its workspace cache:
-
-```bash
-gh workflow run ci.yml --repo arnav-hiwarkar/filmcraft --ref xc/base
-```
-
-Add `-f cold=true` to verify a clean build. Only a dispatch on `xc/base` saves
-its workspace cache, since the fork keeps `main` as the default branch. A PR
-targeting `xc/base` can restore that cache.
+Fix PRs also run `cargo xtask red-check`, which checks that a new or changed
+test can fail on the PR base. See the first test leg for its verdict. A
+maintainer can apply `red-check-exempt` when a regression needs a different
+form of evidence. The `flaky-report` job summarizes tests that pass on a retry.
