@@ -578,9 +578,9 @@ fn raster_from_plan(spec: &LayerSpec, m: &Xform, plan: RasterPlan) -> LayerRaste
     LayerRaster { x: x0, y: y0, img: Image { w, h, px } }
 }
 
-// The pixel budget covers allocations retained by the cache. In-flight renders and caller
+// Allow full-canvas 4K rasters to stay cached. In-flight renders and caller
 // references to evicted pixels have their own lifetimes.
-const RASTER_CACHE_BYTES: usize = 64 << 20;
+const RASTER_CACHE_BYTES: usize = 256 << 20;
 const RASTER_CACHE_ENTRIES: usize = 96;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -591,8 +591,21 @@ enum RasterKey {
 
 type CachedRaster = Option<Arc<LayerRaster>>;
 
+struct RasterEntry {
+    last_used: u64,
+    raster: CachedRaster,
+    exact_placement: Option<RasterKey>,
+}
+
+#[derive(Clone, Copy)]
+struct RasterPlacement {
+    raster_key: RasterKey,
+    origin: (i32, i32),
+}
+
 struct RasterCache {
-    entries: HashMap<RasterKey, (u64, CachedRaster)>,
+    entries: HashMap<RasterKey, RasterEntry>,
+    placements: HashMap<RasterKey, RasterPlacement>,
     bytes: usize,
     budget: usize,
     clock: u64,
@@ -600,14 +613,31 @@ struct RasterCache {
 
 impl RasterCache {
     fn new(budget: usize) -> Self {
-        Self { entries: HashMap::new(), bytes: 0, budget, clock: 0 }
+        Self { entries: HashMap::new(), placements: HashMap::new(), bytes: 0, budget, clock: 0 }
     }
 
     fn get(&mut self, key: RasterKey) -> Option<CachedRaster> {
         let entry = self.entries.get_mut(&key)?;
         self.clock += 1;
-        entry.0 = self.clock;
-        Some(entry.1.clone())
+        entry.last_used = self.clock;
+        Some(entry.raster.clone())
+    }
+
+    fn get_placement(&mut self, exact: RasterKey, allow_move: bool) -> Option<Option<PlacedRaster>> {
+        if allow_move && let Some(placement) = self.placements.get(&exact).copied() {
+            return self.get(placement.raster_key).map(|hit| hit.map(|raster| PlacedRaster { origin: placement.origin, raster }));
+        }
+        self.get(exact).map(|hit| hit.map(|raster| PlacedRaster { origin: (raster.x, raster.y), raster }))
+    }
+
+    // Remember only the most recent exact placement of each relative entry. A stationary
+    // layer can then skip planning, and the alias never owns a second pixel allocation.
+    fn remember_placement(&mut self, exact: RasterKey, key: RasterKey, origin: (i32, i32)) {
+        let Some(entry) = self.entries.get_mut(&key) else { return };
+        if let Some(old) = entry.exact_placement.replace(exact) {
+            self.placements.remove(&old);
+        }
+        self.placements.insert(exact, RasterPlacement { raster_key: key, origin });
     }
 
     fn admit(&mut self, key: RasterKey, raster: CachedRaster) -> CachedRaster {
@@ -620,14 +650,17 @@ impl RasterCache {
             return raster;
         }
         while bytes > self.budget - self.bytes || self.entries.len() >= RASTER_CACHE_ENTRIES {
-            let Some(key) = self.entries.iter().min_by_key(|(_, (age, _))| *age).map(|(&key, _)| key) else { break };
-            if let Some((_, old)) = self.entries.remove(&key) {
-                self.bytes -= raster_bytes(&old);
+            let Some(key) = self.entries.iter().min_by_key(|(_, entry)| entry.last_used).map(|(&key, _)| key) else { break };
+            if let Some(old) = self.entries.remove(&key) {
+                if let Some(exact) = old.exact_placement {
+                    self.placements.remove(&exact);
+                }
+                self.bytes -= raster_bytes(&old.raster);
             }
         }
         self.clock += 1;
         self.bytes += bytes;
-        self.entries.insert(key, (self.clock, raster.clone()));
+        self.entries.insert(key, RasterEntry { last_used: self.clock, raster: raster.clone(), exact_placement: None });
         raster
     }
 }
@@ -726,8 +759,8 @@ fn cached_raster(cache: &Mutex<RasterCache>, spec: &LayerSpec, m: &Xform, (cw, c
     }
     let hash = appearance_hash(spec, m);
     let exact = exact_key(hash.clone(), m, cw, ch);
-    if let Some(hit) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(exact) {
-        return hit.map(|raster| PlacedRaster { origin: (raster.x, raster.y), raster });
+    if let Some(hit) = cache.lock().unwrap_or_else(PoisonError::into_inner).get_placement(exact, allow_move) {
+        return hit;
     }
     let Some(plan) = raster_plan(spec, m, cw, ch) else {
         cache.lock().unwrap_or_else(PoisonError::into_inner).admit(exact, None);
@@ -741,8 +774,12 @@ fn cached_raster(cache: &Mutex<RasterCache>, spec: &LayerSpec, m: &Xform, (cw, c
         && m.iter().all(|v| v.is_finite())
         && let Some(relative) = plan.relative_key(hash, m)
     {
-        if let Some(hit) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(relative) {
-            return hit.map(|raster| PlacedRaster { origin, raster });
+        {
+            let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(hit) = cache.get(relative) {
+                cache.remember_placement(exact, relative, origin);
+                return hit.map(|raster| PlacedRaster { origin, raster });
+            }
         }
         // Oversized glyphs draw absolute outline curves. Only share entries whose keys describe
         // every glyph mask that was used.
@@ -751,7 +788,12 @@ fn cached_raster(cache: &Mutex<RasterCache>, spec: &LayerSpec, m: &Xform, (cw, c
         }
     }
     let raster = Arc::new(raster_from_plan(spec, m, plan));
-    cache.lock().unwrap_or_else(PoisonError::into_inner).admit(key, Some(raster)).map(|raster| PlacedRaster { origin, raster })
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let raster = cache.admit(key, Some(raster))?;
+    if key != exact {
+        cache.remember_placement(exact, key, origin);
+    }
+    Some(PlacedRaster { origin, raster })
 }
 
 /// Over-composite a raster at (`r.x` + `dx`, `r.y` + `dy`) onto `img`.
@@ -976,6 +1018,10 @@ mod raster_cache_tests {
         let moved = assert_matches_original(&cache, &spec, &m);
         assert!(Arc::ptr_eq(&start.raster, &moved.raster));
         assert_ne!(start.origin, moved.origin);
+        let exact = exact_key(appearance_hash(&spec, &m), &m, CANVAS.0, CANVAS.1);
+        let stationary = cache.lock().unwrap().get_placement(exact, true).flatten().unwrap();
+        assert_eq!(stationary.origin, moved.origin);
+        assert!(Arc::ptr_eq(&stationary.raster, &start.raster));
         for x in [1.25, 94.25] {
             m[4] = x;
             let edge = assert_matches_original(&cache, &spec, &m);
@@ -1001,9 +1047,13 @@ mod raster_cache_tests {
     }
 
     fn assert_cache_accounting(cache: &RasterCache) {
-        assert_eq!(cache.bytes, cache.entries.values().map(|(_, r)| raster_bytes(r)).sum::<usize>());
+        assert_eq!(cache.bytes, cache.entries.values().map(|entry| raster_bytes(&entry.raster)).sum::<usize>());
         assert!(cache.bytes <= cache.budget);
         assert!(cache.entries.len() <= RASTER_CACHE_ENTRIES);
+        assert!(cache.placements.len() <= cache.entries.len());
+        for (exact, placement) in &cache.placements {
+            assert!(cache.entries.get(&placement.raster_key).is_some_and(|entry| entry.exact_placement == Some(*exact)));
+        }
     }
 
     #[test]
@@ -1034,15 +1084,27 @@ mod raster_cache_tests {
         assert_cache_accounting(&cache.lock().unwrap());
     }
 
+    fn raster_with_capacity(capacity: usize) -> Arc<LayerRaster> {
+        let mut px = Vec::with_capacity(capacity);
+        px.extend([0.0; 4]);
+        Arc::new(LayerRaster { x: 0, y: 0, img: Image { w: 1, h: 1, px } })
+    }
+
+    #[test]
+    fn a_full_4k_raster_allocation_can_be_reused() {
+        let mut cache = RasterCache::new(RASTER_CACHE_BYTES);
+        // Reserve a 4K float raster's storage without touching every page.
+        let raster = raster_with_capacity(4096 * 2160 * 4);
+        let key = RasterKey::Exact(1);
+        cache.admit(key, Some(raster.clone()));
+        assert!(Arc::ptr_eq(&cache.get(key).flatten().unwrap(), &raster));
+        assert_cache_accounting(&cache);
+    }
+
     #[test]
     fn cache_admission_charges_capacity_and_deduplicates_concurrent_fills() {
         use std::sync::Barrier;
 
-        let make_raster = |capacity| {
-            let mut px = Vec::with_capacity(capacity);
-            px.extend([0.0; 4]);
-            Arc::new(LayerRaster { x: 0, y: 0, img: Image { w: 1, h: 1, px } })
-        };
         let budget = 64 * size_of::<f32>();
         let cache = Mutex::new(RasterCache::new(budget));
         let barrier = Barrier::new(2);
@@ -1050,7 +1112,7 @@ mod raster_cache_tests {
         let (a, b) = std::thread::scope(|scope| {
             let fill = || {
                 assert!(cache.lock().unwrap().get(key).is_none());
-                let raster = make_raster(48);
+                let raster = raster_with_capacity(48);
                 barrier.wait();
                 cache.lock().unwrap().admit(key, Some(raster)).unwrap()
             };
@@ -1063,12 +1125,12 @@ mod raster_cache_tests {
         let mut cache = cache.lock().unwrap();
         assert_eq!(cache.bytes, a.img.px.capacity() * size_of::<f32>());
         let oversized = RasterKey::Exact(2);
-        assert!(cache.admit(oversized, Some(make_raster(96))).is_some());
+        assert!(cache.admit(oversized, Some(raster_with_capacity(96))).is_some());
         assert!(cache.get(oversized).is_none());
         assert!(cache.get(key).is_some());
         assert_cache_accounting(&cache);
 
-        cache.admit(RasterKey::Exact(3), Some(make_raster(48)));
+        cache.admit(RasterKey::Exact(3), Some(raster_with_capacity(48)));
         assert!(cache.get(key).is_none());
         assert_cache_accounting(&cache);
         for key in 4..(4 + RASTER_CACHE_ENTRIES as u64 * 2) {
