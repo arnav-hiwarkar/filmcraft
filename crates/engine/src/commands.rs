@@ -1277,13 +1277,12 @@ fn import_paths(
     // (issue #110): rebuild s.offline.missing so the "Media missing" badge clears, and drop
     // the cached slate of every item that came back so the monitors show the file again. The
     // pool opens each anew, so the file as it is now is what the item reads.
-    let was_missing = s.offline.missing.clone();
-    crate::relink::refresh(s);
-    let back: Vec<ItemId> = was_missing.iter().copied().filter(|i| !s.offline.missing.contains(i)).collect();
-    for item in &back {
-        s.media.remove(*item);
+    let missing = crate::relink::refresh_imported(s);
+    if let Some(documents) = out.get_mut("documents").and_then(Value::as_array_mut) {
+        for report in documents.iter_mut().filter(|r| crate::project_import::is_report(r)) {
+            crate::project_import::report_missing(report, &missing);
+        }
     }
-    s.read_anew(&back);
     Ok(out)
 }
 
@@ -4313,7 +4312,7 @@ fn build() -> Vec<CommandSpec> {
             for i in gone.iter().chain(&offlined) {
                 s.media.remove(*i);
             }
-            crate::relink::refresh(s);
+            crate::relink::refresh_soon(s);
             s.fix_state();
             Ok(json!({"items": gone.len(), "bins": bins.len(), "offline": offlined.len()}))
         }),
@@ -5677,7 +5676,9 @@ fn open_project(s: &mut Session, path: &str, discard: bool) -> Result<Value> {
         s.toast(format!("Upgraded project from schema v{from} to v{}; the original is kept as a backup when you save", filmcraft_format::SCHEMA_VERSION));
     }
     let missing = crate::relink::on_open(s);
-    Ok(json!({"path": path, "schemaVersion": from, "migrated": migrated, "missingMedia": missing, "snapshot": snapshot}))
+    let mut out = json!({"path": path, "schemaVersion": from, "migrated": migrated, "missingMedia": missing.missing_media(), "snapshot": snapshot});
+    mark_media_check(&mut out, &missing);
+    Ok(out)
 }
 
 /// Load a recovery candidate (newest when `id` is None) as the current, unsaved project.
@@ -5694,7 +5695,7 @@ fn recover(s: &mut Session, id: Option<&str>) -> Result<Value> {
     if let Some(seq) = s.state.active_sequence {
         s.events.push(crate::Event::OpenSequence(seq));
     }
-    crate::relink::on_open(s);
+    let missing = crate::relink::on_open(s);
     // Our own journal must hold the recovered state before the old one is deleted.
     s.sync_persistence();
     let per = s.persistence.as_mut().ok_or_else(|| EngineError::Other("recovery is not running".into()))?;
@@ -5713,7 +5714,17 @@ fn recover(s: &mut Session, id: Option<&str>) -> Result<Value> {
     })?;
     per.candidates.remove(idx);
     s.toast(format!("Recovered unsaved changes to {} from {saved_at}", c.meta.project_name));
-    Ok(json!({"id": c.id, "name": c.meta.project_name, "path": c.meta.project_path, "savedAt": saved_at, "revision": c.meta.revision}))
+    let mut out = json!({"id": c.id, "name": c.meta.project_name, "path": c.meta.project_path, "savedAt": saved_at, "revision": c.meta.revision, "missingMedia": missing.missing_media()});
+    mark_media_check(&mut out, &missing);
+    Ok(out)
+}
+
+/// An open's result while its missing-media check runs in the background (or could not start):
+/// `missingMedia` is null (not a count of 0) and `missingMediaCheck` says `running` or `failed`.
+fn mark_media_check(out: &mut Value, missing: &crate::relink::Checked) {
+    if let Some(note) = missing.note() {
+        out["missingMediaCheck"] = json!(note);
+    }
 }
 
 /// Before a dirty project is replaced, write it to the auto-save versions synchronously (also when it was
