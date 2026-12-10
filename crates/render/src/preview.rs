@@ -913,7 +913,7 @@ fn face_source_stamp(data: &filmcraft_text::fonts::FaceData) -> String {
     use filmcraft_text::fonts::FaceData;
     static HASHED: Mutex<Vec<((usize, usize), String)>> = Mutex::new(Vec::new());
     let bytes: &[u8] = match data {
-        FaceData::Static(b) => *b,
+        FaceData::Static(b) => b,
         FaceData::Shared(b) => b.as_slice(),
         FaceData::File(p) => {
             let meta = std::fs::metadata(p).ok();
