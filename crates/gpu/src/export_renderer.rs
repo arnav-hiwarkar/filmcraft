@@ -1,15 +1,14 @@
 //! Off-screen GPU export renderer: composite a frame with the same
-//! [`filmcraft_render::plan::plan_frame`] + [`GpuCompositor`] path the monitors use, then read
-//! the **linear float accumulator** back (not the sRGB display texture), so the result matches
-//! `filmcraft_render::render_sequence`'s premultiplied linear-light RGBA and the export pipeline's
-//! placement, overlays and video limiter see exactly what the CPU renderer would have produced.
+//! [`filmcraft_render::plan::plan_frame`] + [`GpuCompositor`] path the monitors use. Export can
+//! read back premultiplied linear-light RGBA for CPU placement, overlays and the video limiter,
+//! or read back opaque sRGB RGBA8 when the frame needs no further processing.
 //!
 //! Renderers share one off-screen wgpu device (no window), created by the first and kept for the
 //! process, so an export can run several (one per export worker; each has its own compositor and
 //! textures) without opening a device each. With no adapter (headless
 //! machine, unsupported GPU) [`ExportRenderer::new`] returns `None` and the export falls back to
-//! the CPU renderer; a `FramePlan::Image` plan (HDR / wide gamut / anything the plan sends to the
-//! CPU) is returned unchanged — it already is the CPU image.
+//! the CPU renderer. When the plan already contains a CPU image, the renderer uses that image
+//! directly for either output format.
 
 use crate::{GpuCompositor, PreparedPlan, prepare_with};
 use filmcraft_project::{ItemId, Project};
