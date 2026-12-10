@@ -21,9 +21,10 @@
 //! * the clip's duration only where it reaches the picture: near the clip's end (frame
 //!   interpolation looks one source frame ahead), on reversed clips and under effects that run
 //!   across the whole clip (Grow, Move, Spin);
-//! * of a nested sequence, only the clips and transitions in the nest range the window shows;
+//! * of a nested sequence, only the clips and transitions in the nest range the window samples
+//!   (both sides of a transition there, handles included);
 //! * the content of the project LUTs (`lib:`) its effects use, and a stamp of the installed fonts
-//!   when it draws text.
+//!   (each face's bytes, or a font file's path, size and modification time) when it draws text.
 //!
 //! Effects that show other frames widen the window by their reach (`effect_reads`: Echo,
 //! Posterize Time). A clip whose reads can't be bounded is keyed whole, start relative to the
@@ -234,7 +235,7 @@ pub fn video_segments(project: &Project, seq_id: ItemId, id: &RenderIdentity) ->
             let (a, b) = (rate.tick_of(f0), rate.tick_of(f1));
             let mut h = Fnv128(base.0);
             h.json(&(f1 - f0));
-            if window_layers(&mut h, project, seq, &layers, &keys, (a, b)) {
+            if window_layers(&mut h, project, seq, &layers, &keys, (a, rate.tick_of(f1 - 1))) {
                 h.json(&("fonts", &*fonts.get_or_insert_with(font_stamp)));
             }
             out.push(Segment { first_frame: f0, frames: f1 - f0, start: a, end: b, hash: h.hex(), need, cost_ms, clips: clips.clone() });
@@ -255,8 +256,9 @@ fn stretch_keys<'a>(project: &'a Project, layers: &[Layer<'a>], seq_name: &'a st
         .collect()
 }
 
-/// Hash the layers of top-level window `[a, b)`; returns whether it draws text.
-fn window_layers(h: &mut Fnv128, project: &Project, seq: &Sequence, layers: &[Layer], keys: &[Vec<Option<LayerKey>>], (a, b): (Tick, Tick)) -> bool {
+/// Hash the layers of the top-level window that starts at `a` and samples its last frame at
+/// `last`; returns whether it draws text.
+fn window_layers(h: &mut Fnv128, project: &Project, seq: &Sequence, layers: &[Layer], keys: &[Vec<Option<LayerKey>>], (a, last): (Tick, Tick)) -> bool {
     let frame = seq.settings.frame_rate.frame_duration();
     let mut reach = Reach::default();
     for (l, ks) in layers.iter().zip(keys) {
@@ -266,7 +268,7 @@ fn window_layers(h: &mut Fnv128, project: &Project, seq: &Sequence, layers: &[La
         }
         for k in ks {
             match k {
-                Some(k) => reach.merge(key_window(h, project, k, a, b, frame)),
+                Some(k) => reach.merge(key_window(h, project, k, a, (a, last), frame)),
                 None => h.json(&"none"),
             }
         }
@@ -736,22 +738,23 @@ fn layer_key<'a>(project: &'a Project, it: &'a TrackItem, seq_name: &'a str, dep
     LayerKey { it, reads, fixed: h.hex(), tail, nest, reach: scan.reach, depth }
 }
 
-/// Hash layer `k` as window `[a, b)` (timeline ticks, origin `a`) shows it; `frame` is the
-/// sequence frame duration.
-fn key_window(h: &mut Fnv128, project: &Project, k: &LayerKey, a: Tick, b: Tick, frame: Tick) -> Reach {
+/// Hash layer `k` as a window shows it: positions relative to `origin`, frames sampled at
+/// timeline times `first..=last`; `frame` is the frame duration of the layer's sequence.
+fn key_window(h: &mut Fnv128, project: &Project, k: &LayerKey, origin: Tick, (first, last): (Tick, Tick), frame: Tick) -> Reach {
     let it = k.it;
-    h.json(&(&k.fixed, it.start - a));
+    h.json(&(&k.fixed, it.start - origin));
     let r = match k.reads {
         Reads::WholeItem => return k.reach,
         Reads::Instant => Tick::ZERO,
         Reads::Radius(r) => r,
     };
-    // one frame of slack each side: Transform's shutter samples up to a frame ahead
-    let (ra, rb) = (a - r - frame, b + r + frame);
-    if it.end() <= rb + k.tail {
-        h.json(&("end", it.end() - a));
+    let (ra, rb) = (first - r, last + r);
+    // two frames of slack past the last sample before the clip's duration is left out
+    if it.end() <= rb + frame + frame + k.tail {
+        h.json(&("end", it.end() - origin));
     }
-    // keyframes are read at effect time (`effect_time_at`, linear in timeline time)
+    // keyframes are read at effect time (`effect_time_at`, linear in timeline time); one frame of
+    // slack each side covers Transform's shutter, which reads them up to half a frame away
     let (e0, e1) = (it.effect_time_at(ra), it.effect_time_at(rb));
     let (lo, hi) = (e0.min(e1) - frame, e0.max(e1) + frame);
     for (i, e) in it.effects.iter().enumerate() {
@@ -761,8 +764,11 @@ fn key_window(h: &mut Fnv128, project: &Project, k: &LayerKey, a: Tick, b: Tick,
     }
     let mut reach = k.reach;
     if let Some((s, name)) = k.nest {
+        // the nest frames shown, plus the next one that Frame Blending / Optical Flow mix in
+        // (`interpolation_blend` reads one nest frame later, whichever way the clip plays)
         let (n0, n1) = (it.source_time_at(ra), it.source_time_at(rb));
-        reach.merge(nest_window(h, project, s, name, n0.min(n1), n1.max(n0), k.depth + 1));
+        let next = if k.tail > Tick::ZERO { s.settings.frame_rate.frame_duration() } else { Tick::ZERO };
+        reach.merge(nest_window(h, project, s, name, n0.min(n1), n0.max(n1) + next, k.depth + 1));
     }
     reach
 }
@@ -776,12 +782,10 @@ fn keyframes_read(p: &Param, lo: Tick, hi: Tick) -> &[Keyframe] {
     &k[i..j.max(i)]
 }
 
-/// Hash what nested sequence `s` (named `name`) shows over nest times `na..=nb`: its clips and
-/// transitions there, each keyed over that range.
+/// Hash what nested sequence `s` (named `name`) shows when sampled at nest times `na..=nb`: its
+/// clips and transitions there, each keyed over that range.
 fn nest_window(h: &mut Fnv128, project: &Project, s: &Sequence, name: &str, na: Tick, nb: Tick, depth: u32) -> Reach {
     let frame = s.settings.frame_rate.frame_duration();
-    // a clip starting within a frame of the range still reaches it through its own slack
-    let (na, nb) = (na - frame, nb + frame);
     // a nested sequence's captions are drawn into its picture: whole
     h.json(&("captions", &s.caption_tracks));
     let mut reach = Reach { text: !s.caption_tracks.is_empty(), ..Reach::default() };
@@ -790,13 +794,19 @@ fn nest_window(h: &mut Fnv128, project: &Project, s: &Sequence, name: &str, na: 
         if !tr.enabled {
             continue;
         }
-        for x in tr.transitions.iter().filter(|x| x.start <= nb && x.end() >= na) {
+        // a transition draws both enabled sides over its whole range, past their own spans into
+        // the handles (`seq_canvas`): its sides are keyed over the range even where they don't
+        // overlap it
+        let mut sides = Vec::new();
+        for x in tr.transitions.iter().filter(|x| x.start <= nb && x.end() > na) {
             h.json(&transition_key(x, na, true));
+            sides.extend(x.from.into_iter().chain(x.to));
         }
-        for it in tr.items.iter().filter(|i| i.enabled && i.start <= nb && i.end() >= na) {
+        // items cover `[start, end)` (`Track::item_at`)
+        for it in tr.items.iter().filter(|i| i.enabled && ((i.start <= nb && i.end() > na) || sides.contains(&i.id))) {
             h.json(&("item", ti));
             let k = layer_key(project, it, name, depth);
-            reach.merge(key_window(h, project, &k, na, nb, frame));
+            reach.merge(key_window(h, project, &k, na, (na, nb), frame));
         }
     }
     let text = finish_window(h, project, s, reach, na);
@@ -861,10 +871,20 @@ fn source_draws_text(project: &Project, id: ItemId, depth: u32) -> bool {
     }
 }
 
-/// A stamp of the faces the text renderer resolves from (family, style, source, size). Recomputed
-/// when faces are added (a system scan, a picked font file).
+/// The installed-font revision: the font database only grows (a system scan, a picked font file,
+/// a graphics template's fonts), so its face count changes on every registration. Caches of
+/// [`video_segments`] results key on it next to the project.
+pub fn font_revision() -> usize {
+    filmcraft_text::fonts::all_faces().len()
+}
+
+/// A stamp of the faces the text renderer resolves from (family, style, and the face's bytes or
+/// a font file's path, size and modification time). Recomputed when faces are added.
 fn font_stamp() -> String {
     static STAMP: Mutex<Option<(usize, String)>> = Mutex::new(None);
+    // `fonts::resolve` scans the system folders on the first family it lacks; scan now, so the
+    // faces don't change after the stamp is taken
+    filmcraft_text::fonts::scan_system();
     let faces = filmcraft_text::fonts::all_faces();
     let mut stamp = STAMP.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((n, s)) = stamp.as_ref()
@@ -876,12 +896,7 @@ fn font_stamp() -> String {
         .iter()
         .map(|f| {
             let i = &f.info;
-            let data = match &i.data {
-                filmcraft_text::fonts::FaceData::Static(b) => format!("static {}", b.len()),
-                filmcraft_text::fonts::FaceData::Shared(b) => format!("shared {}", b.len()),
-                filmcraft_text::fonts::FaceData::File(p) => format!("file {} {}", p.display(), std::fs::metadata(p).map_or(0, |m| m.len())),
-            };
-            (i.family.clone(), i.style.clone(), i.weight, i.italic, i.index, i.origin, data)
+            (i.family.clone(), i.style.clone(), i.weight, i.italic, i.index, i.origin, face_source_stamp(&i.data))
         })
         .collect();
     rows.sort();
@@ -889,6 +904,38 @@ fn font_stamp() -> String {
     h.json(&rows);
     let s = h.hex();
     *stamp = Some((faces.len(), s.clone()));
+    s
+}
+
+/// What a face's bytes are: a content hash for faces held in memory (hashed once per buffer), and
+/// for a font file read on first use its path, size and modification time.
+fn face_source_stamp(data: &filmcraft_text::fonts::FaceData) -> String {
+    use filmcraft_text::fonts::FaceData;
+    static HASHED: Mutex<Vec<((usize, usize), String)>> = Mutex::new(Vec::new());
+    let bytes: &[u8] = match data {
+        FaceData::Static(b) => *b,
+        FaceData::Shared(b) => b.as_slice(),
+        FaceData::File(p) => {
+            let meta = std::fs::metadata(p).ok();
+            let modified = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
+            return format!("file {} {:?} {:?}", p.display(), meta.map(|m| m.len()), modified);
+        }
+    };
+    // the database keeps every buffer alive, so its address and length name it for the process
+    let at = (bytes.as_ptr() as usize, bytes.len());
+    let mut hashed = HASHED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, s)) = hashed.iter().find(|(k, _)| *k == at) {
+        return s.clone();
+    }
+    let mut h = Fnv128::new();
+    for c in bytes.chunks(8) {
+        let mut w = [0u8; 8];
+        w[..c.len()].copy_from_slice(c);
+        h.0 ^= u64::from_le_bytes(w) as u128;
+        h.0 = h.0.wrapping_mul(Fnv128::PRIME);
+    }
+    let s = format!("bytes {} {}", bytes.len(), h.hex());
+    hashed.push((at, s.clone()));
     s
 }
 

@@ -487,6 +487,66 @@ fn a_nest_edit_rekeys_only_windows_showing_that_part_of_the_nest() {
     assert_eq!(by_frame(&before, 200), by_frame(&after, 200), "a window after it");
 }
 
+/// A nested sequence with `inner` on its own outer sequence, frames 0.. for `frames` frames.
+fn nest_in_outer(p: &mut Project, inner: ItemId, frames: i64) -> ItemId {
+    let settings = p.sequence(inner).unwrap().settings.clone();
+    let outer = p.new_sequence("outer", settings, 1, 1, None);
+    place_kind(p, outer, TrackKind::Video, inner, 0, frames);
+    outer
+}
+
+#[test]
+fn a_nest_edit_one_frame_inside_window_edges_rekeys_only_that_window() {
+    // M21's nested edit: a detail at nest frames [49, 95), one frame inside the window [48, 96)
+    // at each end, is sampled by that window only
+    let (mut p, matte, _, inner) = setup();
+    place(&mut p, inner, 0, matte, 0, 192);
+    let detail = place(&mut p, inner, 1, matte, 49, 46);
+    add_fx(&mut p, inner, detail, "brightness_contrast");
+    let outer = nest_in_outer(&mut p, inner, 192);
+    let before = video_segments(&p, outer);
+    param_mut(&mut p, inner, detail, "brightness_contrast", "brightness").value = ParamValue::Float(35.0);
+    assert_eq!(changed(&before, &video_segments(&p, outer)), vec![48]);
+}
+
+#[test]
+fn a_nested_dissolve_keys_its_incoming_side_where_it_draws_it_from_the_handle() {
+    // the dissolve runs over nest frames [276, 324) around the cut at 300: the window [240, 288)
+    // shows its first frames, where the incoming clip is drawn before its own start
+    let (mut p, matte, _, inner) = setup();
+    let a = place(&mut p, inner, 0, matte, 0, 300);
+    let b = place(&mut p, inner, 0, matte, 300, 180);
+    let q = p.sequence_mut(inner).unwrap();
+    q.find_item_mut(b).unwrap().1.source_in = F.tick_of(48);
+    q.video_tracks[0].transitions.push(filmcraft_project::Transition {
+        id: Default::default(),
+        effect: find_effect("cross_dissolve").unwrap().instance(),
+        start: F.tick_of(276),
+        duration: F.tick_of(48),
+        from: Some(a),
+        to: Some(b),
+        align: Default::default(),
+        reverse: false,
+    });
+    let outer = nest_in_outer(&mut p, inner, 480);
+    let before = video_segments(&p, outer);
+    add_fx(&mut p, inner, b, "tint");
+    let hit = changed(&before, &video_segments(&p, outer));
+    assert!(hit.contains(&240), "the window drawing the incoming handle: {hit:?}");
+    assert!(hit.iter().all(|&f| f >= 240), "windows before the dissolve keep their keys: {hit:?}");
+}
+
+#[test]
+fn registering_a_font_rekeys_text_windows_only() {
+    let (mut p, matte, _, seq) = setup();
+    let title = place(&mut p, seq, 0, matte, 0, 48);
+    add_fx(&mut p, seq, title, "simple_text");
+    place(&mut p, seq, 0, matte, 48, 48);
+    let before = video_segments(&p, seq);
+    filmcraft_text::fonts::add_font_data(filmcraft_text::fonts::INTER_BOLD.to_vec());
+    assert_eq!(changed(&before, &video_segments(&p, seq)), vec![0], "only the window that draws text");
+}
+
 #[test]
 fn the_renderer_identity_rekeys_every_window() {
     let (p, seq, _) = animated_clip();
@@ -502,11 +562,12 @@ fn a_library_lut_change_rekeys_only_the_clips_that_use_it() {
     let (mut p, matte, ocean, seq) = setup();
     let a = place(&mut p, seq, 0, matte, 0, 48);
     place(&mut p, seq, 0, ocean, 48, 48);
-    p.luts.push(ProjectLut { id: "l1".into(), name: "Look".into(), source_path: None, format: "cube".into(), text: "LUT_3D_SIZE 2\n".into() });
+    let cube = |f: fn([f32; 3]) -> [f32; 3]| filmcraft_color::Lut::from_cube(filmcraft_color::Lut3d::from_fn(5, f)).to_cube();
+    p.luts.push(ProjectLut { id: "l1".into(), name: "Look".into(), source_path: None, format: "cube".into(), text: cube(|c| c).into() });
     add_fx(&mut p, seq, a, "lumetri");
     param_mut(&mut p, seq, a, "lumetri", "input_lut").value = ParamValue::Text("lib:l1".into());
     let before = video_segments(&p, seq);
-    p.luts[0].text = "LUT_3D_SIZE 3\n".into();
+    p.luts[0].text = cube(|c| [c[2], c[1], c[0]]).into();
     let hit = changed(&before, &video_segments(&p, seq));
     assert_eq!(hit, vec![0]);
 }

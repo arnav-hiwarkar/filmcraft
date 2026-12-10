@@ -34,7 +34,7 @@ use filmcraft_export::{ExportSettings, Format, GpuRendering};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_media::{FrameRequest, SharedSource};
 use filmcraft_project::{ItemId, Project, marked_end};
-use filmcraft_render::preview::{AudioSegment, Need, RenderIdentity, Segment, audio_segments, segment_at, video_segments};
+use filmcraft_render::preview::{AudioSegment, Need, RenderIdentity, Segment, audio_segments, font_revision, segment_at, video_segments};
 use filmcraft_time::{FrameRate, Tick, TimeRange};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -83,7 +83,8 @@ impl RenderMode {
     }
 }
 
-type Memo = (Arc<Project>, ItemId, Arc<Vec<Segment>>);
+/// Segments of one project snapshot and sequence at one installed-font revision.
+type Memo = (Arc<Project>, ItemId, usize, Arc<Vec<Segment>>);
 type AudioMemo = (Arc<Project>, ItemId, Arc<Vec<AudioSegment>>);
 
 /// Preview files of one project, plus memoized segments for the latest project snapshots.
@@ -492,14 +493,19 @@ impl PreviewStore {
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Segments of `seq` in this project snapshot (memoized per snapshot).
+    /// Segments of `seq` in this project snapshot (memoized per snapshot and installed-font
+    /// revision: registering fonts, e.g. a graphics template's, changes the picture of text
+    /// windows without a new project snapshot).
     pub fn segments(&self, project: &Arc<Project>, seq: ItemId) -> Arc<Vec<Segment>> {
         let mut memo = self.memo.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, s)) = memo.iter().find(|(p, q, _)| Arc::ptr_eq(p, project) && *q == seq) {
+        let fonts = font_revision();
+        if let Some((_, _, _, s)) = memo.iter().find(|(p, q, f, _)| Arc::ptr_eq(p, project) && *q == seq && *f == fonts) {
             return s.clone();
         }
         let segs = Arc::new(video_segments(project, seq, &self.identity));
-        memo.push((project.clone(), seq, segs.clone()));
+        // keyed by the revision read before: fonts registered meanwhile (or by the stamp's
+        // system scan) only cost one more computation on the next call
+        memo.push((project.clone(), seq, fonts, segs.clone()));
         if memo.len() > 4 {
             memo.remove(0);
         }
