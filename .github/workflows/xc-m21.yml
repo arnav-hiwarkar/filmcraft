@@ -24,8 +24,8 @@ jobs:
     timeout-minutes: 45
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      # P0-FC-CLEAN at the P2-FC-PREVIEW branch point, with the old two-argument API.
-      BASE_SHA: a20bda8e91b814d75325015396fce72c2324783b
+      # fork xc/base after P0-FC-CLEAN merged (this PR's merge base), with the old two-argument API.
+      BASE_SHA: 07df21833f86b5995e1be99aa0f789e20128baf7
       M21_SEED: 21
       M21_REPS: 9
       CARGO_INCREMENTAL: 0
