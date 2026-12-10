@@ -423,6 +423,8 @@ pub struct FilmcraftApp {
     window_files: Vec<craft::ui::runtime::drag::OsFile>,
     timeline_view_last: Option<filmcraft_engine::project::SequenceView>,
     pub fps: f32,
+    /// The UI-pass probe of `perf.stats.ui`: repaint requests, passes, monitor frames, composites.
+    pub(crate) perf_probe: app::perf_probe::PerfProbe,
     last_time: f64,
     pub tl: panels::timeline::TlState,
     /// The audio meters' levels per strip.

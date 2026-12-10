@@ -1,6 +1,7 @@
 //! `perf.stats` in the app: the engine's counters (decoder / GOP cache, jobs) plus playback
 //! (shown / dropped frames), the frame workers (decode and render ms per job, request hit rate,
-//! cache use), UI frame rate and process CPU time. Readable over the control channel
+//! cache use), the UI pass (frame rate, repaint requests, passes, Program monitor frames, pass and
+//! composite ms: `app/perf_probe.rs`) and process CPU time. Readable over the control channel
 //! (`perf.stats`, or `engine.execute {"command": "perf.stats"}`) and MCP `command_run`.
 
 use serde_json::{Value, json};
@@ -48,7 +49,11 @@ pub fn stats(app: &FilmcraftApp) -> Value {
         "projectRevision": app.session.revision,
         "playheadFrame": app.session.active_sequence().map(|q| q.settings.frame_rate.frame_at(app.session.playhead())),
     });
-    v["ui"] = json!({"fps": app.fps, "frameMs": if app.fps > 0.0 { 1000.0 / app.fps as f64 } else { 0.0 }});
+    // the UI-pass probe's window (repaint requests, passes, monitor frames, pass and composite ms) plus the frame rate
+    let mut ui = app.perf_probe.snapshot(app.now());
+    ui["fps"] = json!(app.fps);
+    ui["frameMs"] = json!(if app.fps > 0.0 { 1000.0 / app.fps as f64 } else { 0.0 });
+    v["ui"] = ui;
     v["process"] = json!({"cpuS": crate::frames::process_cpu_time().map(|d| d.as_secs_f64())});
     v
 }

@@ -53,7 +53,7 @@ fn importing_a_project_keeps_source_relative_media_across_undo_redo_and_reopen()
             Ok(())
         })
         .unwrap();
-    source.execute("file.saveAs", json!({"path":source_path})).unwrap();
+    source.execute("file.saveAs", json!({"path":&source_path})).unwrap();
     let source_bytes = std::fs::read(&source_path).unwrap();
     std::fs::remove_file(&removed).unwrap();
     let saved = filmcraft_format::decode(&source_bytes).unwrap().project;
@@ -67,7 +67,7 @@ fn importing_a_project_keeps_source_relative_media_across_undo_redo_and_reopen()
     target.execute("file.saveAs", json!({"path":target_path})).unwrap();
     let original = target.project.clone();
     let active = target.state.active_sequence;
-    let report = target.execute("file.import", json!({"paths":[source_path]})).unwrap();
+    let report = target.execute("file.import", json!({"paths":[&source_path]})).unwrap();
     let new_media = result_ids(&report["documents"][0]["items"])[0];
     let new_seq = result_ids(&report["sequences"])[0];
     assert_ne!(new_media, target_media);
@@ -414,4 +414,42 @@ fn a_media_browser_drag_with_a_folder_imports_its_media_without_merging_its_proj
     assert_eq!(imported.len(), 1);
     assert_eq!(target.project.item(imported[0]).unwrap().name, "clip.wav");
     assert!(target.project.sequences().next().is_none());
+}
+
+/// With the background check on (the desktop app), a project import says its missing media is
+/// still being checked instead of reporting none, and the check, once in, lists what is missing.
+#[test]
+fn a_project_import_reports_a_running_media_check_then_lists_what_is_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let wav = filmcraft_media::wav::write_wav16(&[0.25; 4_800], 1, 48_000);
+    let (kept, removed) = (temp.path().join("kept.wav"), temp.path().join("removed.wav"));
+    std::fs::write(&kept, &wav).unwrap();
+    std::fs::write(&removed, &wav).unwrap();
+    let source_path = temp.path().join("Source.fcproj");
+    let mut source = Session::default();
+    source.execute("file.import", json!({"paths":[&kept, &removed]})).unwrap();
+    source.execute("file.saveAs", json!({"path":&source_path})).unwrap();
+    std::fs::remove_file(&removed).unwrap();
+    let removed_item = |s: &Session| {
+        s.project
+            .items
+            .values()
+            .find(|it| it.as_media().is_some_and(|m| matches!(&m.media, MediaRef::File { path } if path.ends_with("removed.wav"))))
+            .unwrap()
+            .id
+    };
+
+    let mut now = Session::default();
+    let report = now.execute("file.import", json!({"paths":[&source_path]})).unwrap();
+    assert_eq!(report["documents"][0]["missingMedia"].as_array().map(Vec::len), Some(1), "{report}");
+
+    let mut later = Session::default();
+    later.media_check.background = true;
+    let report = later.execute("file.import", json!({"paths":[&source_path]})).unwrap();
+    let document = &report["documents"][0];
+    assert!(document["missingMedia"].is_null(), "{report}");
+    assert_eq!(document["missingMediaCheck"], "running");
+    crate::relink_tests::settle(&mut later);
+    assert_eq!(later.offline.missing, vec![removed_item(&later)]);
+    assert_eq!(later.offline, now.offline);
 }

@@ -14,7 +14,7 @@
 //! - `ui.elements {prefix?}`: the keyed nodes of the window's access tree, `{id, rect, label}`
 //! - `ui.set {tool?, workspace?, mode?, theme?, focused?, playbackRes?, timeline?:{pps,scroll}, …}`;
 //!   the hold keys go to `control_holds::set`
-//! - `ui.panel.show {panel}` / `ui.panel.close {panel}`, `ui.docking`, `perf.stats`
+//! - `ui.panel.show {panel}` / `ui.panel.close {panel}`, `ui.docking`, `perf.stats {reset?}`
 //! - `ui.click`, `ui.move`, `ui.wheel`, `ui.key`, `ui.release`, `ui.type`, `ui.ime`, `ui.drop`,
 //!   `ui.focus`, `ui.capsLock`: injected input (`craft::automation::synthetic`)
 //! - `ui.drag {from:{id|x,y}, to:{id|x,y}, steps?, modifiers?}`: a press held through `steps`
@@ -659,7 +659,15 @@ pub fn handle(app: &mut FilmcraftApp, ctx: &egui::Context, req: &ControlRequest)
         "ui.menu.list" => ok(menu_list(app)),
         "ui.inspect" => ok(inspect(app, ctx)),
         "ui.docking" => ok(json!({"layout": app.ui.dock, "focused": app.ui.focused, "maximized": app.ui.keys.maximized})),
-        "perf.stats" => ok(crate::perf::stats(app)),
+        "perf.stats" => {
+            let stats = crate::perf::stats(app);
+            // `reset`: answer the window so far, then start a new one for the UI-pass probe
+            if p.get("reset").and_then(Value::as_bool).unwrap_or(false) {
+                let now = app.now();
+                app.perf_probe.reset(now);
+            }
+            ok(stats)
+        }
         "ui.elements" => Reply::from_result(elements(app, ctx, s("prefix").unwrap_or(""))),
         "ui.set" => Reply::from_result(handle_ui_set(app, ctx, p).map(|()| Value::Null)),
         "ui.panel.show" | "ui.panel.close" => {

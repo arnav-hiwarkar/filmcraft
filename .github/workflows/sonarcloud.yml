@@ -4,21 +4,38 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, labeled]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.ref == 'refs/heads/main' && format('sonarcloud-main-{0}', github.sha) || format('sonarcloud-{0}', github.ref) }}
+  group: >-
+    ${{ github.ref == 'refs/heads/main' && format('sonarcloud-main-{0}', github.sha)
+    || format('sonarcloud-{0}{1}', github.ref,
+    github.event_name == 'pull_request'
+    && (!contains(github.event.pull_request.labels.*.name, 'sonar')
+    || (github.event.action == 'labeled' && github.event.label.name != 'sonar'))
+    && format('-skip-{0}', github.run_id) || '') }}
   # A push to main is the run that publishes coverage; superseded runs there would never finish.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   sonarcloud:
+    if: >-
+      github.event_name == 'push'
+      || (github.event.pull_request.head.repo.full_name == github.repository
+      && contains(github.event.pull_request.labels.*.name, 'sonar')
+      && (github.event.action != 'labeled' || github.event.label.name == 'sonar'))
     # Tracked at @main so org-wide CI improvements propagate without PR churn.
     uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
     with:
       # Match the font revision used by the regular gate and release builds.
       fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
-    secrets: inherit
+      # No dependency cache for the instrumented build: with the analysis on main and labelled PRs
+      # only, its entry (about 1.3 GB) is worth less than the room it takes in the 10 GB Actions cache
+      # that the PR gates restore from. Each analysis builds its archive from source instead.
+      build-cache: false
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_CLOUD_PAT: ${{ secrets.SONAR_CLOUD_PAT }}
