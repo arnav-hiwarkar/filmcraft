@@ -1,14 +1,15 @@
 name: xc-quick
 
-# Fork only (D47, D48): the one check a fork pull request runs, as two PARALLEL legs of one matrix
-# job (no `needs`, no result job; IMPROVER pass 9). Each leg selects the tests the change reaches with the gate's select-platforms step (the crates
+# Fork only (D47, D48): the one check a fork pull request runs, as three PARALLEL legs of one matrix
+# job (no `needs`, no result job; IMPROVER passes 9-10): two test legs and a lint leg. Each leg selects the tests the change reaches with the gate's select-platforms step (the crates
 # owning a changed file, declared readers and reverse dependencies; the build setup, a Cargo.toml,
 # Cargo.lock or the toolchain select everything), restores the rolling cache entry ci.yml's gate
 # saves on every push to xc/base (same gate-setup inputs, so the same key; restore only), then runs
 # its half of the tests: `cargo xtask ci --tests --shard K/2`, nextest's name-hash partition, as
-# ci.yml's shards. Leg 1 also runs the doctests, the translation report and red-check; leg 2 also
-# runs `cargo xtask ci --lint` (fmt, clippy -D warnings, ...). One leg failing cancels the other
-# (fail-fast). The UI integration tests are most of the test time, and the hash splits them evenly. With the repo
+# ci.yml's shards; leg 1 also runs the doctests, the translation report and red-check. The lint
+# leg runs the gate's lint checks: unreached .rs files, `cargo xtask ci --lint` (fmt, clippy
+# -D warnings, layers, assets, test binaries, wasm) and, when packaging/ or .github/ changed,
+# Packaging lint's nightly source contracts. One leg failing cancels the others (fail-fast). The UI integration tests are most of the test time, and the hash splits them evenly. With the repo
 # variable XC_QUICK=1, every other workflow's jobs skip pull requests and run on the xc/base push.
 on:
   pull_request:
@@ -24,11 +25,11 @@ concurrency:
 
 jobs:
   quick:
-    name: xc-quick (${{ matrix.shard }}/2)
+    name: xc-quick (${{ matrix.leg }})
     strategy:
       fail-fast: true
       matrix:
-        shard: [1, 2]
+        leg: ["1/2", "2/2", lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -46,6 +47,21 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
+      - name: Unreached Rust files
+        if: matrix.leg == 'lint'
+        uses: arnav-hiwarkar/craft-common-actions/actions/unreached-rs@1d75b991611e03e9559432467b890d4b8ccba6cb
+      # Packaging lint's no-build job (packaging-lint.yml, nightly-source-contract), for a change it covers.
+      - name: Nightly source contracts
+        if: matrix.leg == 'lint' && github.event_name == 'pull_request'
+        run: |
+          if git diff --name-only HEAD^1 HEAD | grep -qE '^(packaging/|\.github/)'; then
+            python3 packaging/nightly-tests.py
+            bash packaging/linux/nightly-launch-test.sh
+            bash packaging/linux/apprun-test.sh
+            bash packaging/linux/nightly-arch-tar-test.sh
+          else
+            echo "No packaging/ or .github/ change: skipped."
+          fi
       - id: select
         if: github.event_name == 'pull_request'
         uses: arnav-hiwarkar/craft-common-actions/actions/select-platforms@1d75b991611e03e9559432467b890d4b8ccba6cb
@@ -89,9 +105,10 @@ jobs:
           cache-workspace-crates: true
           writes: false
       - name: Lint
-        if: matrix.shard == 2
+        if: matrix.leg == 'lint'
         run: cargo xtask ci --lint
       - name: Selected tests
-        run: cargo xtask ci --tests --shard "${{ matrix.shard }}/2"
+        if: matrix.leg != 'lint'
+        run: cargo xtask ci --tests --shard "${{ matrix.leg }}"
       - name: Lockfile unchanged
         run: git diff --exit-code -- Cargo.lock
