@@ -4,8 +4,6 @@ on:
   push:
     branches: [main, xc/base]
   pull_request:
-    # Fork only (D47): a pull request into xc/base runs xc-quick.yml instead; the push that merges it runs this.
-    branches-ignore: [xc/base]
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
 
@@ -15,16 +13,19 @@ permissions:
 # Only a label the gate reads may restart the active PR run.
 concurrency:
   group: >-
-    ci-${{ github.event_name == 'pull_request'
+    ci-${{ (github.event_name == 'pull_request'
     && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action)
     || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name))
+    || github.event_name == 'push' && github.ref == 'refs/heads/xc/base')
     && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Fork only (D48): a newer push to xc/base cancels the older trunk run too (fix forward).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/xc/base' }}
 
 jobs:
   many-tests:
     if: >-
-      github.event_name == 'pull_request'
+      (vars.XC_QUICK != '1' || github.event_name != 'pull_request')
+      && github.event_name == 'pull_request'
       && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action)
       || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name))
     uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
@@ -43,7 +44,7 @@ jobs:
 
   gate:
     needs: many-tests
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.many-tests.result != 'skipped') }}
+    if: ${{ (vars.XC_QUICK != '1' || github.event_name != 'pull_request') && (!cancelled() && (github.event_name != 'pull_request' || needs.many-tests.result != 'skipped')) }}
     uses: arnav-hiwarkar/craft-common-actions/.github/workflows/gate.yml@xc/base
     with:
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
@@ -97,7 +98,8 @@ jobs:
     name: ci / required
     needs: gate
     if: >-
-      ${{ !cancelled() && needs.gate.result != 'cancelled' && needs.gate.result != 'skipped'
+      ${{ (vars.XC_QUICK != '1' || github.event_name != 'pull_request')
+      && !cancelled() && needs.gate.result != 'cancelled' && needs.gate.result != 'skipped'
       && needs.gate.outputs.main-ci-turn != 'superseded' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -124,7 +126,7 @@ jobs:
   flaky-report:
     needs: [gate]
     # Not when the gate was skipped (a label the gate does not read): there is nothing to record.
-    if: ${{ !cancelled() && needs.gate.result != 'skipped' && (github.event_name == 'pull_request' || github.run_attempt != '1') }}
+    if: ${{ (vars.XC_QUICK != '1' || github.event_name != 'pull_request') && (!cancelled() && needs.gate.result != 'skipped' && (github.event_name == 'pull_request' || github.run_attempt != '1')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     continue-on-error: true

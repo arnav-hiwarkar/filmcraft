@@ -8,8 +8,6 @@ on:
       - CLAUDE.md
       - .github/workflows/house-rules.yml
   pull_request:
-    # Fork only (D47): a pull request into xc/base runs xc-quick.yml instead; the push that merges it runs this.
-    branches-ignore: [xc/base]
     paths:
       - AGENTS.md
       - CLAUDE.md
@@ -25,6 +23,7 @@ concurrency:
 
 jobs:
   house-rules:
+    if: vars.XC_QUICK != '1' || github.event_name != 'pull_request'
     uses: arnav-hiwarkar/craft-common-actions/.github/workflows/house-rules.yml@xc/base
     with:
       rust: true
