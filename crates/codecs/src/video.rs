@@ -424,7 +424,184 @@ pub fn h264_factory(e: &SampleEntry) -> Option<Result<Box<dyn VideoDecoder>>> {
 
 #[cfg(test)]
 mod h264_worker_tests {
-    use super::{AtomicUsize, H264Decoder, H264WorkerReservation, Ordering, VideoDecoder};
+    use super::{AtomicUsize, DecodedFrame, H264Decoder, H264WorkerReservation, Ordering, VideoDecoder};
+    use crate::gop::{GopCache, VideoSamples};
+    use craft_video::h264::{Encoder, EncoderConfig, Packet, PacketFormat, Preset, YuvFrame};
+    use filmcraft_frame::{PixelData, VideoFrame};
+    use filmcraft_media::cancel::{background, with_background};
+    use filmcraft_time::Tick;
+    use std::collections::BTreeMap;
+
+    const FPS: u32 = 24;
+    const GOP: i64 = 8;
+    const FRAMES: i64 = 32;
+
+    struct PlaybackSource {
+        avcc: Vec<u8>,
+        packets: Vec<Packet>,
+        opens: AtomicUsize,
+        reads: AtomicUsize,
+    }
+
+    impl PlaybackSource {
+        fn encode(source: u8) -> Self {
+            // Original synthetic clips. Each has a different luma range and a moving pattern.
+            const W: usize = 64;
+            const H: usize = 48;
+            let mut config = EncoderConfig::new(W as u32, H as u32, FPS, 1);
+            config.format = PacketFormat::LengthPrefixed;
+            config.preset = Preset::Speed;
+            config.keyint = GOP as u32;
+            config.scenecut = false;
+            config.threads = 1;
+            let mut encoder = Encoder::new(config).expect("software H.264 encoder");
+            let avcc = encoder.avcc();
+            let u = [96; W * H / 4];
+            let v = [160; W * H / 4];
+            let mut y = [0; W * H];
+            let mut packets = Vec::new();
+            for pts in 0..FRAMES {
+                for (i, pixel) in y.iter_mut().enumerate() {
+                    let stripe = (i % W + 2 * (i / W) + 3 * pts as usize) % 32;
+                    *pixel = 24 + 48 * source + stripe as u8;
+                }
+                let input = YuvFrame { y: &y, u: &u, v: &v, y_stride: W, uv_stride: W / 2 };
+                packets.extend(encoder.try_encode(&input, pts).expect("encode frame"));
+            }
+            packets.extend(encoder.flush());
+            assert_eq!(packets.len(), FRAMES as usize);
+            assert!(packets.iter().any(|packet| packet.pts == GOP && packet.keyframe), "seek fixture needs a second IDR");
+            Self { avcc, packets, opens: AtomicUsize::new(0), reads: AtomicUsize::new(0) }
+        }
+
+        fn reference(&self) -> BTreeMap<i64, VideoFrame> {
+            static LIVE: AtomicUsize = AtomicUsize::new(0);
+            let workers = H264WorkerReservation::reserve(&LIVE, 1, false, true);
+            let mut decoder = H264Decoder::open_avcc(self.avcc.clone(), workers).expect("single-worker reference decoder");
+            let mut output = BTreeMap::new();
+            for packet in &self.packets {
+                output.extend(decoder.decode(&packet.data, packet.pts).expect("reference decode").into_iter().map(|p| (p.pts, p.frame)));
+            }
+            output.extend(decoder.flush().into_iter().map(|p| (p.pts, p.frame)));
+            assert!(output.keys().copied().eq(0..FRAMES), "reference outputs each presentation timestamp once");
+            output
+        }
+    }
+
+    static PLAYBACK_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+    impl VideoSamples for PlaybackSource {
+        fn count(&self) -> usize {
+            self.packets.len()
+        }
+        fn pts(&self, i: usize) -> i64 {
+            self.packets[i].pts
+        }
+        fn sync_before(&self, i: usize) -> usize {
+            self.packets[..=i].iter().rposition(|p| p.keyframe).expect("initial IDR")
+        }
+        fn sample_at(&self, t: i64) -> Option<usize> {
+            self.packets.iter().position(|p| p.pts == t)
+        }
+        fn read(&self, i: usize) -> crate::Result<Vec<u8>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(self.packets[i].data.clone())
+        }
+        fn make_decoder(&self) -> crate::Result<Box<dyn VideoDecoder>> {
+            // A fixed budget gives a capped thumbnail decoder and a floor-sized replacement
+            // once all four sources are live, independent of the runner's core count.
+            let workers = H264WorkerReservation::reserve(&PLAYBACK_LIVE, 8, background(), false);
+            let decoder = H264Decoder::open_avcc(self.avcc.clone(), workers)?;
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(TimestampedDecoder(decoder)))
+        }
+    }
+
+    // GopCache returns a VideoFrame and uses DecodedFrame::pts as the cache key. Surface that
+    // same decoder timestamp on the returned frame so the test can compare it to the reference.
+    struct TimestampedDecoder(H264Decoder);
+
+    impl TimestampedDecoder {
+        fn expose_pts(mut picture: DecodedFrame) -> DecodedFrame {
+            picture.frame.pts = Tick::from_rational(picture.pts, 1, i64::from(FPS));
+            picture
+        }
+    }
+
+    impl VideoDecoder for TimestampedDecoder {
+        fn decode(&mut self, sample: &[u8], pts: i64) -> crate::Result<Vec<DecodedFrame>> {
+            Ok(self.0.decode(sample, pts)?.into_iter().map(Self::expose_pts).collect())
+        }
+        fn flush(&mut self) -> Vec<DecodedFrame> {
+            self.0.flush().into_iter().map(Self::expose_pts).collect()
+        }
+        fn reset(&mut self) {
+            self.0.reset();
+        }
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn thread_limited(&self) -> bool {
+            self.0.thread_limited()
+        }
+    }
+
+    fn planes(frame: &VideoFrame) -> &[std::sync::Arc<Vec<u8>>; 3] {
+        let PixelData::Yuv8 { planes, .. } = &frame.data else { panic!("expected 8-bit YUV") };
+        planes
+    }
+
+    #[test]
+    fn four_h264_sources_match_serial_decode_through_play_seek_and_promotion() {
+        let sources = [0, 1, 2, 3].map(PlaybackSource::encode);
+        let reference = sources.each_ref().map(PlaybackSource::reference);
+        for (source, expected) in reference.iter().enumerate() {
+            for other in &reference[..source] {
+                assert_ne!(planes(&expected[&GOP]), planes(&other[&GOP]), "fixture sources share a picture");
+            }
+        }
+
+        let caches = sources.each_ref().map(|_| GopCache::new(None));
+        let check = |source: usize, pts: i64| {
+            let frame = caches[source].frame(&sources[source], pts).expect("playback frame");
+            let expected = &reference[source][&pts];
+            assert_eq!(frame.pts, Tick::from_rational(pts, 1, i64::from(FPS)), "source {source} at {pts}: PTS");
+            assert_eq!((frame.width, frame.height), (expected.width, expected.height), "source {source} at {pts}: dimensions");
+            assert!(planes(&frame) == planes(expected), "source {source} at {pts}: YUV bytes differ");
+        };
+
+        with_background(true, || check(0, GOP));
+        for (source, clip) in sources.iter().enumerate() {
+            check(source, GOP);
+            assert_eq!(clip.opens.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(PLAYBACK_LIVE.load(Ordering::Relaxed), sources.len());
+
+        let thumb = &sources[0];
+        let mut foreground_misses = 0;
+        for pts in GOP + 1..FRAMES {
+            let opens_before = thumb.opens.load(Ordering::Relaxed);
+            let reads_before = thumb.reads.load(Ordering::Relaxed);
+            for source in 0..sources.len() {
+                check(source, pts);
+            }
+            let opens_after = thumb.opens.load(Ordering::Relaxed);
+            if thumb.reads.load(Ordering::Relaxed) > reads_before {
+                assert_eq!(opens_after, 2, "foreground miss at {pts} should use the promoted decoder");
+                foreground_misses += usize::from(opens_before == 2);
+            }
+        }
+        assert_eq!(thumb.opens.load(Ordering::Relaxed), 2, "first foreground miss should promote the thumbnail decoder");
+        assert!(foreground_misses >= 2, "need successive foreground misses after promotion");
+
+        // Playback started at the second GOP, so the first picture requires a backward seek.
+        for (source, clip) in sources.iter().enumerate() {
+            let reads_before = clip.reads.load(Ordering::Relaxed);
+            check(source, 0);
+            assert!(clip.reads.load(Ordering::Relaxed) > reads_before, "source {source}: seek hit the cache");
+            assert_eq!(clip.opens.load(Ordering::Relaxed), if source == 0 { 2 } else { 1 }, "source {source}: seek reopened decoder");
+        }
+    }
 
     #[test]
     fn native_worker_allocation_divides_the_budget_and_floors_it_at_two() {
