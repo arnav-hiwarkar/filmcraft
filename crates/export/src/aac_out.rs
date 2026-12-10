@@ -114,6 +114,8 @@ pub(crate) fn export(
         let mut mux = Mp4Writer::new(Out::create(settings)?, opts).map_err(io)?;
         let mut track = TrackConfig::new(entry, a.sr);
         track.media_start = Some(i64::from(enc.priming()));
+        // Each AAC frame decodes from the one before it: roll distance -1 (ISO/IEC 14496-12 §10.1).
+        track.roll_distance = Some(-1);
         let track = mux.add_track(track).map_err(io)?;
         Sink::Mp4 { mux, track, frame: enc.frame_size() }
     };
