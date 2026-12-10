@@ -1242,7 +1242,9 @@ mod tests {
                 markers: vec![],
                 offline: false,
                 proxy: None,
+                proxy_made_from: None,
                 identity: None,
+                last_read: None,
             };
             let title = p.add_item("Lower third", Label::Iris, ItemKind::Media(Box::new(media)), None);
             m.0.insert(title, Arc::new(overlay));
