@@ -3,8 +3,10 @@
 # Never goes upstream; ffmpeg is a CI oracle here, never shipped.
 name: xc M10 AAC priming
 
+# Runs only once the lead labels the PR `xc-m10-go`, after EffectCraft's M10 is positive (PHASE-2 gate).
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - .github/workflows/xc-aac-priming.yml
       - .github/xc/m10/**
@@ -22,7 +24,7 @@ concurrency:
 jobs:
   export:
     name: export + ffmpeg oracle (Linux)
-    if: github.repository == 'arnav-hiwarkar/filmcraft'
+    if: github.repository == 'arnav-hiwarkar/filmcraft' && contains(github.event.pull_request.labels.*.name, 'xc-m10-go')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

@@ -2,8 +2,8 @@
 """Compare decoded click peaks to their expected output samples.
 
 Usage: analyse.py <m10 dir> <out dir>
-Each case must hear every click in both variants and all three decoders.
-Every with-roll offset must be zero. Both Linux runs must pass and produce
+Each case must hear every click on both channels in both variants and all three
+decoders. Every with-roll offset, left and right, must be zero. Both Linux runs must pass and produce
 identical exports and offsets. No-roll offsets show whether the group changed
 AVFoundation timing. Writes a JSON result and a Markdown summary.
 """
@@ -39,13 +39,13 @@ def load(path, shift):
     return a
 
 
-def peak(stereo, around):
-    """Find the loudest left-channel frame in the click's window."""
+def peak(stereo, around, channel):
+    """Find the loudest frame of one channel (0 left, 1 right) in the click's window."""
     window = range(max(0, around - REACH), min(len(stereo) // 2, around + REACH))
-    best = max(window, key=lambda i: abs(stereo[2 * i]), default=None)
+    best = max(window, key=lambda i: abs(stereo[2 * i + channel]), default=None)
     if best is None:
         return None
-    level = abs(stereo[2 * best])
+    level = abs(stereo[2 * best + channel])
     return best if math.isfinite(level) and level >= MIN_CLICK else None
 
 
@@ -108,11 +108,13 @@ def analyse_case(directory, case, ext):
             except ValueError as err:
                 row["issues"].append(f"{key}: {err}")
                 continue
-            peaks = [peak(pcm, click) for click in clicks]
-            if None in peaks or len(set(peaks)) != len(clicks):
-                row["issues"].append(f"{key}: did not hear every click")
+            # each channel on its own: a click delayed or missing on one side fails
+            peaks = [[peak(pcm, click, ch) for click in clicks] for ch in (0, 1)]
+            if any(None in side or len(set(side)) != len(clicks) for side in peaks):
+                row["issues"].append(f"{key}: did not hear every click on both channels")
                 continue
-            row["offsets"][key] = [p - c for p, c in zip(peaks, clicks)]
+            # flat, per click: left offset then right offset
+            row["offsets"][key] = [p - c for pl, pr, c in zip(*peaks, clicks) for p in (pl, pr)]
     return row
 
 
@@ -156,7 +158,7 @@ def main():
     positive = all(verdict["positive"] for verdict in cases.values())
     versions = root / "linux-versions.txt"
     result = {
-        "cell": "M10", "label": "M", "metric": "decoded click peak minus expected output sample",
+        "cell": "M10", "label": "M", "metric": "decoded click peak minus expected output sample, per click left then right",
         "sha": os.environ.get("M10_SHA", ""), "base_sha": os.environ.get("M10_BASE_SHA", ""),
         "linux": versions.read_text() if versions.is_file() else "",
         "macos": os.environ.get("M10_MACOS", ""), "test_exits": exits,
@@ -167,7 +169,7 @@ def main():
 
     lines = ["# M10 FilmCraft AAC click offsets (M, samples at 48 kHz)", "",
              f"Head `{result['sha']}` · base `{result['base_sha']}` · macOS `{result['macos']}` · Linux tests {exits}",
-             "", "Offsets are relative to the expected output sample. Missing results are shown as —.",
+             "", "Offsets are relative to the expected output sample, per click left then right. Missing results are shown as —.",
              "", "| Case | Run | Variant | ffmpeg | AVF track | AVF mix |",
              "|---|---|---|---|---|---|"]
     for case in CASES:
