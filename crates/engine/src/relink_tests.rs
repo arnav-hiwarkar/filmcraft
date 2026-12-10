@@ -816,15 +816,36 @@ impl SlowMount {
             return;
         }
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let open = self.gate.open.lock().unwrap();
+        self.gate.wait();
+    }
+}
+
+impl Gate {
+    /// Wait until the test opens the gate.
+    fn wait(&self) {
+        let open = self.open.lock().unwrap();
         // bounded, so a test that never opens the gate leaves no thread waiting forever; a timeout
         // is recorded and fails the test ([`Latch`])
-        let (open, waited) = self.gate.opened.wait_timeout_while(open, std::time::Duration::from_secs(30), |open| !*open).unwrap();
+        let (open, waited) = self.opened.wait_timeout_while(open, std::time::Duration::from_secs(30), |open| !*open).unwrap();
         drop(open);
         if waited.timed_out() {
-            self.gate.timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
+}
+
+/// Hold each stat a worker of `s` takes for a proxy's record in flight, after the stat, until the
+/// latch is released; and how many such stats were taken.
+fn hold_looks(s: &Session) -> (Latch, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let gate = std::sync::Arc::<Gate>::default();
+    let looked = std::sync::Arc::<std::sync::atomic::AtomicUsize>::default();
+    let (g, n) = (gate.clone(), looked.clone());
+    let hook: std::sync::Arc<dyn Fn(&str) + Send + Sync> = std::sync::Arc::new(move |_file: &str| {
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        g.wait();
+    });
+    *s.media_check.in_flight.after_look.lock().unwrap() = Some(hook);
+    (Latch(gate), looked)
 }
 
 impl crate::Services for SlowMount {
@@ -1269,30 +1290,42 @@ fn replacing_a_check_stuck_on_a_share_asks_it_once() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A file coming back whose item has a proxy made from it is read anew from a stat the worker took:
-/// applying the check takes no stat on the thread that polls it (the interface's).
-#[test]
-fn media_coming_back_with_a_proxy_is_looked_at_on_the_worker() {
-    let root = tmp_dir("relink-background-proxy-back");
-    let (path, items) = saved_project(&root);
+/// Open the project of [`saved_project`] in `s` with a.mov missing, give its item a proxy made from
+/// the file, then put a.mov back: the item and a.mov.
+fn proxy_back(s: &mut Session, root: &std::path::Path) -> (ItemId, std::path::PathBuf) {
+    let (path, items) = saved_project(root);
     let a = root.join("Media/a.mov");
     std::fs::remove_file(&a).unwrap();
-    let mut s = background_session();
     s.execute("file.open", json!({"path": path})).unwrap();
-    settle(&mut s);
+    settle(s);
     assert_eq!(s.offline.missing, vec![items[0]], "setup: a.mov is missing");
     let m = std::sync::Arc::make_mut(&mut s.project).item_mut(items[0]).unwrap().as_media_mut().unwrap();
     // a proxy made from the file read before; the file that comes back has not been read
     m.proxy_made_from = Some(filmcraft_project::FileRecord { file: a.to_string_lossy().into_owned(), stamp: None, identity: None });
     m.last_read = None;
     make_movie(&a, DemoScene::Aurora, W, H, 12);
+    (items[0], a)
+}
+
+/// Import a new movie `name` into `s`'s project, which checks the project again.
+fn import(s: &mut Session, root: &std::path::Path, name: &str) {
+    let file = root.join("Media").join(name);
+    make_movie(&file, DemoScene::CityNight, W, H, 12);
+    s.execute("file.import", json!({"paths": [file.to_string_lossy()]})).unwrap();
+}
+
+/// A file coming back whose item has a proxy made from it is read anew from a stat the worker took:
+/// applying the check takes no stat on the thread that polls it (the interface's).
+#[test]
+fn media_coming_back_with_a_proxy_is_looked_at_on_the_worker() {
+    let root = tmp_dir("relink-background-proxy-back");
+    let mut s = background_session();
+    let (item, _) = proxy_back(&mut s, &root);
     // an unrelated import checks the project again
-    let c = root.join("Media/c.mov");
-    make_movie(&c, DemoScene::CityNight, W, H, 12);
-    s.execute("file.import", json!({"paths": [c.to_string_lossy()]})).unwrap();
+    import(&mut s, &root, "c.mov");
     crate::media_watch::LOOKED_HERE.with(|n| n.set(0));
     settle(&mut s);
-    assert!(!s.offline.missing.contains(&items[0]), "a.mov came back");
+    assert!(!s.offline.missing.contains(&item), "a.mov came back");
     assert_eq!(crate::media_watch::LOOKED_HERE.with(std::cell::Cell::get), 0, "no stat was taken on the polling thread");
     assert!(s.jobs.iter().any(|j| j.label == "Checking proxies are up to date"), "the file is read anew for its proxy");
     let _ = std::fs::remove_dir_all(&root);
@@ -1399,4 +1432,56 @@ fn an_edl_imported_again_over_its_file_written_over_is_the_latest_read_of_it() {
     s.execute("file.import", json!({"paths": [media.join("cut.edl").to_string_lossy()]})).unwrap();
     s.undo().unwrap();
     assert!(stale(&mut s), "the list imported again read another file at the clip's path");
+}
+
+/// A share stuck on the stat a worker takes for a proxy's record: a check replacing that one makes
+/// no other call about the same file while the stat is in flight (it waits for the stat to end), and
+/// lands once it has.
+#[test]
+fn replacing_a_check_stuck_on_a_proxys_stat_asks_nothing_more_of_the_file() {
+    let root = tmp_dir("relink-background-stuck-look");
+    let (mut s, mount, asked) = slow_session_with(Some("a.mov"), true);
+    // the mount only counts the workers' calls about a.mov
+    mount.release();
+    let (item, _) = proxy_back(&mut s, &root);
+    let (looks, looked) = hold_looks(&s);
+    import(&mut s, &root, "c.mov");
+    wait_until("the worker takes a.mov's stat", || looked.load(std::sync::atomic::Ordering::SeqCst) == 1);
+    let before = asked.load(std::sync::atomic::Ordering::SeqCst);
+    // another import replaces the check
+    import(&mut s, &root, "d.mov");
+    wait_until("the new check waits for the stat in flight", || s.media_check.in_flight.waiting() == 1);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), before, "no call about a.mov while its stat is in flight");
+    looks.release();
+    settle(&mut s);
+    assert!(!s.offline.missing.contains(&item), "a.mov came back");
+    assert!(s.jobs.iter().any(|j| j.label == "Checking proxies are up to date"), "the file is read anew for its proxy");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The file at a path coming back is replaced and the media watcher reads it while the check's
+/// worker, its stat of the file before already taken, is held up: the watcher's newer read stands,
+/// and the older stat does not replace it.
+#[test]
+fn a_read_made_while_the_check_runs_stands_over_the_workers_older_stat() {
+    let root = tmp_dir("relink-background-newer-read");
+    let mut s = background_session();
+    let (item, a) = proxy_back(&mut s, &root);
+    let (looks, looked) = hold_looks(&s);
+    import(&mut s, &root, "c.mov");
+    wait_until("the worker takes a.mov's stat", || looked.load(std::sync::atomic::Ordering::SeqCst) == 1);
+    // a.mov is written over, and read as the media watcher reads it, for every item on its path
+    make_movie(&a, DemoScene::CityNight, W, H, 24);
+    let read = crate::media_pool::read_record(&a.to_string_lossy(), &*s.services, crate::media_pool::Identify::IfReadable).unwrap();
+    assert!(read.identity.is_some(), "setup: the read identifies the file");
+    let stored = crate::media_watch::proxied_path(&s.project, item).unwrap().to_string();
+    s.media_stamps.entry(stored).or_default().read = Some(read.clone());
+    std::sync::Arc::make_mut(&mut s.project).item_mut(item).unwrap().as_media_mut().unwrap().last_read = Some(read.clone());
+    looks.release();
+    settle(&mut s);
+    assert!(!s.offline.missing.contains(&item), "a.mov came back");
+    let m = s.project.item(item).unwrap().as_media().unwrap();
+    assert_eq!(m.last_read.as_ref(), Some(&read), "the newer read stands");
+    assert!(!s.jobs.iter().any(|j| j.label == "Checking proxies are up to date"), "nothing is read anew from the older stat");
+    let _ = std::fs::remove_dir_all(&root);
 }
