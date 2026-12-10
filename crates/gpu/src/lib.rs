@@ -65,7 +65,7 @@ type UploadKey = (usize, u32, u32);
 
 enum LayerUpload {
     Cached(UploadKey),
-    FrameLocal(UploadTextures),
+    FrameLocal(Box<UploadTextures>),
 }
 
 struct UploadTextures {
@@ -928,7 +928,7 @@ impl GpuCompositor {
                 let p = if cpu_fx.get(i).is_some_and(Option::is_some) { None } else { p };
                 match upload_policy {
                     UploadPolicy::Cached => LayerUpload::Cached(self.upload_cached(&l.frame, p)),
-                    UploadPolicy::FrameLocal => LayerUpload::FrameLocal(self.upload(&l.frame, p)),
+                    UploadPolicy::FrameLocal => LayerUpload::FrameLocal(Box::new(self.upload(&l.frame, p))),
                 }
             })
             .collect();
@@ -943,7 +943,7 @@ impl GpuCompositor {
         for (l, upload) in layers.iter().zip(&uploads) {
             let textures = match upload {
                 LayerUpload::Cached(key) => self.uploads.get(key).map(|entry| &entry.textures),
-                LayerUpload::FrameLocal(textures) => Some(textures),
+                LayerUpload::FrameLocal(textures) => Some(textures.as_ref()),
             };
             // A monitor upload evicted by later layers draws transparent texels.
             let src = textures.map_or(
