@@ -62,7 +62,9 @@ fn project(dir: &Scratch) -> (Arc<Project>, ItemId, SourceMap) {
             markers: vec![],
             offline: false,
             proxy: None,
+            proxy_made_from: None,
             identity: None,
+            last_read: None,
         };
         let id = p.add_item(&info.name, Label::Iris, ItemKind::Media(Box::new(clip)), None);
         m.0.insert(id, src);
