@@ -370,6 +370,7 @@ impl FilmcraftApp {
         updates_ui::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.tick_media_refresh(ctx, now);
+        self.tick_media_check(ctx);
     }
 
     /// Apply engine events that change the active sequence/view, toast or project.

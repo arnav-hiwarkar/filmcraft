@@ -47,6 +47,21 @@ impl FilmcraftApp {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
     }
 
+    /// Apply the missing-media check of the project just opened or imported once its worker is
+    /// done ([`filmcraft_engine::Session::poll_media_check`]), looking again shortly while it
+    /// runs so its result (the Link Media dialog, the toasts) lands without waiting for input.
+    pub(super) fn tick_media_check(&mut self, ctx: &egui::Context) {
+        if !self.session.media_check_running() {
+            return;
+        }
+        self.session.poll_media_check();
+        if self.session.media_check_running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
     /// The document's title: the held title of a capture first, else the project name, marked
     /// "Edited" while it has unsaved changes. The header and the window title show the same text.
     pub fn document_title(&self) -> String {
