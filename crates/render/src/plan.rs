@@ -556,10 +556,12 @@ fn covers_canvas(layer: &PlanLayer, (w, h): (usize, usize), generated: bool) -> 
     }
     match &layer.frame.data {
         PixelData::Yuv8 { alpha: None, .. } | PixelData::Yuv16 { alpha: None, .. } => true,
-        PixelData::RgbaF32(px) => fw.checked_mul(fh).and_then(|n| n.checked_mul(4)) == Some(px.len()) && px.chunks_exact(4).all(|p| p[3] == 1.0),
+        PixelData::RgbaF32(px) => fw.checked_mul(fh).and_then(|n| n.checked_mul(4)) == Some(px.len()) && px.as_chunks::<4>().0.iter().all(|p| p[3] == 1.0),
         // File readers can return an opaque RGBA8 slate when a frame cannot be read. Some
         // provider wrappers don't expose that as an error or through is_offline_slate().
-        PixelData::Rgba8(px) if generated => fw.checked_mul(fh).and_then(|n| n.checked_mul(4)) == Some(px.len()) && px.chunks_exact(4).all(|p| p[3] == u8::MAX),
+        PixelData::Rgba8(px) if generated => {
+            fw.checked_mul(fh).and_then(|n| n.checked_mul(4)) == Some(px.len()) && px.as_chunks::<4>().0.iter().all(|p| p[3] == u8::MAX)
+        }
         _ => false,
     }
 }
