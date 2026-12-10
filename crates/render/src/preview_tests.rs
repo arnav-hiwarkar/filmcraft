@@ -2,10 +2,22 @@
 
 use filmcraft_media::generators::GeneratorSource;
 use filmcraft_media::{DemoScene, Generator, MediaSource};
-use filmcraft_project::{ClipId, ItemId, ItemKind, Label, MediaClip, MediaRef, ParamValue, Project, SequenceSettings, TrackKind, find_effect};
+use filmcraft_project::{ClipId, ItemId, ItemKind, Label, MediaClip, MediaRef, ParamValue, Project, ProjectLut, SequenceSettings, TrackKind, find_effect};
 use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick, TimeRange};
 
-use crate::preview::{Need, Segment, audio_segments, effect_cost_ms, segment_at, video_segments};
+use crate::preview::{EffectReads, Need, RenderIdentity, Segment, WINDOW_SECONDS, effect_cost_ms, effect_reads, segment_at};
+
+fn id() -> RenderIdentity {
+    RenderIdentity::current(false)
+}
+
+fn video_segments(p: &Project, seq: ItemId) -> Vec<Segment> {
+    crate::preview::video_segments(p, seq, &id())
+}
+
+fn audio_segments(p: &Project, seq: ItemId) -> Vec<crate::preview::AudioSegment> {
+    crate::preview::audio_segments(p, seq, &id())
+}
 
 fn add_gen(p: &mut Project, g: GeneratorSource) -> ItemId {
     let info = g.info().clone();
@@ -318,4 +330,205 @@ fn a_subclip_that_is_its_own_parent_does_not_recurse_forever() {
     }
     let s = std::thread::Builder::new().stack_size(256 << 10).spawn(move || video_segments(&p, seq).len()).unwrap().join().unwrap();
     assert_eq!(s, 1);
+}
+
+// ---------------------------------------------------------------- windows
+
+const F: FrameRate = FrameRate::FPS_24;
+
+fn hashes(s: &[Segment]) -> Vec<String> {
+    s.iter().map(|s| s.hash.clone()).collect()
+}
+
+/// Windows whose key differs between two segmentations with the same bounds.
+fn changed(a: &[Segment], b: &[Segment]) -> Vec<i64> {
+    assert_eq!(bounds(a), bounds(b), "same windows");
+    a.iter().zip(b).filter(|(x, y)| x.hash != y.hash).map(|(x, _)| x.first_frame).collect()
+}
+
+fn param_mut<'a>(p: &'a mut Project, seq: ItemId, clip: ClipId, fx: &str, param: &str) -> &'a mut filmcraft_project::Param {
+    p.sequence_mut(seq).unwrap().find_item_mut(clip).unwrap().1.effect_mut(fx).unwrap().params.get_mut(param).unwrap()
+}
+
+/// A 10 s clip (five windows) whose opacity has keyframes at 0.5 s, 1 s and 9 s.
+fn animated_clip() -> (Project, ItemId, ClipId) {
+    let (mut p, matte, _, seq) = setup();
+    let c = place(&mut p, seq, 0, matte, 0, 240);
+    let o = param_mut(&mut p, seq, c, "opacity", "opacity");
+    o.toggle_animation(F.tick_of(12));
+    o.set_at(F.tick_of(24), ParamValue::Float(80.0));
+    o.set_at(F.tick_of(216), ParamValue::Float(20.0));
+    (p, seq, c)
+}
+
+/// Windows re-keyed by changing the opacity keyframe at 0.5 s.
+fn rekeyed_by_early_keyframe(p: &mut Project, seq: ItemId, c: ClipId) -> Vec<i64> {
+    let before = video_segments(p, seq);
+    param_mut(p, seq, c, "opacity", "opacity").set_at(F.tick_of(12), ParamValue::Float(50.0));
+    changed(&before, &video_segments(p, seq))
+}
+
+#[test]
+fn a_long_stretch_splits_into_windows_from_its_start() {
+    let (mut p, matte, ocean, seq) = setup();
+    place(&mut p, seq, 0, matte, 10, 240);
+    place(&mut p, seq, 1, ocean, 100, 24);
+    let s = video_segments(&p, seq);
+    let longest = F.frame_at(Tick(WINDOW_SECONDS * TICKS_PER_SECOND)) + 1;
+    assert!(s.len() > 3, "several windows");
+    assert_eq!(s[0].first_frame, 10, "the grid starts at the stretch start");
+    for w in s.windows(2) {
+        assert_eq!(w[0].first_frame + w[0].frames, w[1].first_frame, "windows tile the stretch");
+    }
+    assert!(s.iter().all(|w| w.frames > 0 && w.frames <= longest));
+    assert_eq!(s.last().map(|w| w.first_frame + w.frames), Some(250));
+    // the two-layer stretch 100..124 is cut out of the windows, not straddled
+    assert!(s.iter().any(|w| w.first_frame == 100) && s.iter().any(|w| w.first_frame == 124));
+    // the windows of one stretch share its cost
+    let first: Vec<_> = s.iter().take_while(|w| w.first_frame < 100).collect();
+    assert!(first.len() > 1 && first.iter().all(|w| w.cost_ms == first[0].cost_ms && w.need == first[0].need));
+}
+
+#[test]
+fn a_tail_trim_rekeys_only_the_last_windows() {
+    let (mut p, matte, _, seq) = setup();
+    let c = place(&mut p, seq, 0, matte, 0, 240);
+    add_fx(&mut p, seq, c, "tint");
+    let before = video_segments(&p, seq);
+    p.sequence_mut(seq).unwrap().find_item_mut(c).unwrap().1.duration = F.tick_of(200);
+    let after = video_segments(&p, seq);
+    let kept = after.iter().filter(|w| before.iter().any(|b| b.hash == w.hash)).count();
+    assert!(kept >= after.len() - 2, "at most the last two windows re-key ({kept} of {} kept)", after.len());
+    assert_eq!(by_frame(&before, 0), by_frame(&after, 0));
+    assert_ne!(by_frame(&before, 199), by_frame(&after, 199), "the window that now ends the clip");
+}
+
+#[test]
+fn a_keyframe_edit_rekeys_only_windows_that_read_it() {
+    let (mut p, seq, c) = animated_clip();
+    let hit = rekeyed_by_early_keyframe(&mut p, seq, c);
+    assert!(hit.contains(&0), "the window holding the keyframe");
+    assert!(!hit.iter().any(|&f| f >= 48), "windows past its right neighbour keep their keys: {hit:?}");
+    // the late keyframe is the right neighbour of every window from 1 s on: they all read it
+    let before = video_segments(&p, seq);
+    param_mut(&mut p, seq, c, "opacity", "opacity").set_at(F.tick_of(216), ParamValue::Float(10.0));
+    let late = changed(&before, &video_segments(&p, seq));
+    assert!(late.contains(&48) && late.contains(&192), "{late:?}");
+}
+
+#[test]
+fn echo_and_posterize_time_widen_what_a_window_reads() {
+    let (mut p, seq, c) = animated_clip();
+    let plain = rekeyed_by_early_keyframe(&mut p, seq, c).len();
+    for (fx, param, value) in [("echo", "time", -1.0), ("posterize_time", "rate", 0.25)] {
+        let (mut p, seq, c) = animated_clip();
+        add_fx(&mut p, seq, c, fx);
+        if fx == "echo" {
+            param_mut(&mut p, seq, c, fx, "count").value = ParamValue::Float(3.0);
+        }
+        param_mut(&mut p, seq, c, fx, param).value = ParamValue::Float(value);
+        let wide = rekeyed_by_early_keyframe(&mut p, seq, c).len();
+        assert!(wide > plain, "{fx}: {wide} windows re-keyed, {plain} without it");
+    }
+}
+
+#[test]
+fn whole_clip_readers_and_unknown_effects_rekey_every_window() {
+    let unknown = |p: &mut Project, seq: ItemId, c: ClipId| {
+        let mut e = find_effect("tint").unwrap().instance();
+        e.effect = "an_effect_from_a_newer_build".into();
+        p.sequence_mut(seq).unwrap().find_item_mut(c).unwrap().1.effects.push(e);
+    };
+    let stabilize = |p: &mut Project, seq: ItemId, c: ClipId| add_fx(p, seq, c, "warp_stabilizer");
+    let adders: [&dyn Fn(&mut Project, ItemId, ClipId); 2] = [&unknown, &stabilize];
+    for add in adders {
+        let (mut p, seq, c) = animated_clip();
+        add(&mut p, seq, c);
+        let n = video_segments(&p, seq).len();
+        assert_eq!(rekeyed_by_early_keyframe(&mut p, seq, c).len(), n);
+    }
+}
+
+fn media_mut(p: &mut Project, item: ItemId) -> &mut MediaClip {
+    match &mut p.item_mut(item).unwrap().kind {
+        ItemKind::Media(m) => &mut **m,
+        _ => panic!("not media"),
+    }
+}
+
+#[test]
+fn relinking_rekeys_every_window_of_the_clip_and_a_proxy_none() {
+    let (mut p, matte, ocean, seq) = setup();
+    place(&mut p, seq, 0, matte, 0, 240);
+    place(&mut p, seq, 0, ocean, 240, 48);
+    let before = video_segments(&p, seq);
+    media_mut(&mut p, matte).proxy = Some(MediaRef::Generator(Generator::ColorMatte { color: [0.0, 0.0, 1.0, 1.0] }));
+    assert_eq!(hashes(&video_segments(&p, seq)), hashes(&before), "a proxy is never read by a preview");
+    media_mut(&mut p, matte).media = MediaRef::Generator(Generator::ColorMatte { color: [0.0, 1.0, 0.0, 1.0] });
+    let after = video_segments(&p, seq);
+    let hit = changed(&before, &after);
+    assert!(before.iter().filter(|w| w.first_frame < 240).all(|w| hit.contains(&w.first_frame)));
+    assert!(!hit.contains(&240), "the next clip keeps its key");
+}
+
+#[test]
+fn a_nest_edit_rekeys_only_windows_showing_that_part_of_the_nest() {
+    let (mut p, matte, ocean, inner) = setup();
+    place(&mut p, inner, 0, matte, 0, 240);
+    let late = place(&mut p, inner, 1, ocean, 96, 48);
+    let settings = p.sequence(inner).unwrap().settings.clone();
+    let outer = p.new_sequence("outer", settings, 1, 1, None);
+    place_kind(&mut p, outer, TrackKind::Video, inner, 0, 240);
+    let before = video_segments(&p, outer);
+    add_fx(&mut p, inner, late, "tint");
+    let after = video_segments(&p, outer);
+    assert_ne!(by_frame(&before, 110), by_frame(&after, 110), "the window showing the edited clip");
+    assert_eq!(by_frame(&before, 10), by_frame(&after, 10), "a window before it");
+    assert_eq!(by_frame(&before, 200), by_frame(&after, 200), "a window after it");
+}
+
+#[test]
+fn the_renderer_identity_rekeys_every_window() {
+    let (p, seq, _) = animated_clip();
+    let base = crate::preview::video_segments(&p, seq, &id());
+    for other in [RenderIdentity { gpu: true, ..id() }, RenderIdentity { build: format!("{}-next", id().build), ..id() }] {
+        let s = crate::preview::video_segments(&p, seq, &other);
+        assert_eq!(changed(&base, &s).len(), base.len(), "{other:?}");
+    }
+}
+
+#[test]
+fn a_library_lut_change_rekeys_only_the_clips_that_use_it() {
+    let (mut p, matte, ocean, seq) = setup();
+    let a = place(&mut p, seq, 0, matte, 0, 48);
+    place(&mut p, seq, 0, ocean, 48, 48);
+    p.luts.push(ProjectLut { id: "l1".into(), name: "Look".into(), source_path: None, format: "cube".into(), text: "LUT_3D_SIZE 2\n".into() });
+    add_fx(&mut p, seq, a, "lumetri");
+    param_mut(&mut p, seq, a, "lumetri", "input_lut").value = ParamValue::Text("lib:l1".into());
+    let before = video_segments(&p, seq);
+    p.luts[0].text = "LUT_3D_SIZE 3\n".into();
+    let hit = changed(&before, &video_segments(&p, seq));
+    assert_eq!(hit, vec![0]);
+}
+
+#[test]
+fn display_only_sequence_settings_rekey_nothing() {
+    let (mut p, seq, _) = animated_clip();
+    let before = video_segments(&p, seq);
+    let s = &mut p.sequence_mut(seq).unwrap().settings;
+    s.display = filmcraft_time::TimeDisplay::Frames;
+    s.preset = "another preset".into();
+    s.preview_codec = "another codec".into();
+    s.working_space = "another label".into();
+    assert_eq!(hashes(&video_segments(&p, seq)), hashes(&before));
+}
+
+#[test]
+fn every_registered_video_effect_has_an_audited_read_class() {
+    let unaudited: Vec<_> = filmcraft_project::effect_defs()
+        .iter()
+        .filter(|d| d.kind == filmcraft_project::EffectKind::Video && effect_reads(d.id) == EffectReads::Unaudited)
+        .map(|d| d.id)
+        .collect();
+    assert!(unaudited.is_empty(), "classify these in `effect_reads` (preview.rs): {unaudited:?}");
 }
