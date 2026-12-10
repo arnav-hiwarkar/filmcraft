@@ -483,10 +483,11 @@ have no identity, so relinking them skips the fingerprint check.
   notices come when it is: the window looks every pass, and the next command sent over the control
   channel applies a check that has finished (a command never waits for one still running).
   `media.status` asks about each file itself. A check is dropped when another project is opened
-  before it is done. The CLI, `mcp --headless` and the web app check on the spot, as before.
+  before it is done, and one replaced by a newer check stops asking (a worker inside a slow file call
+  ends when that call returns). The CLI, `mcp --headless` and the web app check on the spot, as before.
   `media.findMissing`, `media.linkMedia` and the commands that act on the missing list
   (`media.relink`, `media.replaceFootage`, `media.autoRelink`, `media.offlineAll`) check on the spot
-  when a background check is still running, and it gives way to them (its notices and dialog then
+  when a background check is still running or the last one could not finish, and a running one gives way to them (its notices and dialog then
   use their list). If the check could not start, the results say `missingMediaCheck: "failed"`; if
   it cannot finish, the missing list stays as it was. Either way an error notice says the media
   files could not be checked. When media comes back, the monitors are refreshed so no picture

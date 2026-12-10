@@ -157,7 +157,7 @@ pub(crate) fn scan_items<'a>(items: impl IntoIterator<Item = &'a filmcraft_proje
 /// no later poll puts its older answers back.
 pub fn refresh(s: &mut Session) -> Vec<Missing> {
     let pending = s.media_check.pending.take();
-    let then = pending.and_then(|p| s.media_check.retire(p, s.document_epoch));
+    let then = pending.and_then(|p| p.retire(s.document_epoch));
     let list = scan(&s.project, &s.media, &*s.services);
     remember(s, &list);
     if let Some(then) = then {
@@ -166,16 +166,18 @@ pub fn refresh(s: &mut Session) -> Vec<Missing> {
     list
 }
 
-/// Before a command that acts on [`OfflineState::missing`]: a background check still running
-/// takes over on the spot ([`refresh`]), so the command never acts on a list the check has not
-/// filled in yet. These are explicit actions, like Link Media, so the scan runs where they do.
+/// Before a command that acts on [`OfflineState::missing`]: while a background check still runs,
+/// or the last one could not finish, the list is not complete, so the scan runs on the spot
+/// ([`refresh`], which takes over a running check). These are explicit actions, like Link Media,
+/// so the scan runs where they do.
 fn take_over_check(s: &mut Session) {
-    if s.media_check.pending.is_some() {
+    if s.media_check.pending.is_some() || s.media_check.unchecked {
         refresh(s);
     }
 }
 
 fn remember(s: &mut Session, list: &[Missing]) {
+    s.media_check.unchecked = false;
     s.offline.missing = list.iter().filter(|m| m.status != "proxyMissing").map(|m| ItemId(m.item)).collect();
 }
 
@@ -208,31 +210,9 @@ pub struct MediaCheck {
     /// build has no threads and always does.
     pub background: bool,
     pending: Option<Pending>,
-    /// A replaced check whose worker was still running (stopped, but maybe inside a slow file
-    /// call). At most one is kept: while it runs, a further replacement waits ([`Pending::owed`]),
-    /// so a stalled share never collects one worker per edit.
-    superseded: Option<JoinHandle<Option<Probes>>>,
-}
-
-impl MediaCheck {
-    /// Whether the one replaced worker allowed is still running.
-    fn superseded_busy(&mut self) -> bool {
-        if self.superseded.as_ref().is_some_and(JoinHandle::is_finished) {
-            self.superseded = None;
-        }
-        self.superseded.is_some()
-    }
-
-    /// Let go of `pending`, stopping its worker; a still-running worker is kept as the one
-    /// superseded check when that slot is free, else detached. Returns the work it still had to
-    /// do when it was a check of document `epoch`.
-    fn retire(&mut self, pending: Pending, epoch: u64) -> Option<Then> {
-        let Pending { epoch: was, worker, then, .. } = pending;
-        if !worker.is_finished() && !self.superseded_busy() {
-            self.superseded = Some(worker);
-        }
-        (was == epoch).then_some(then)
-    }
+    /// The last background check could not finish (no worker thread, or it panicked): the
+    /// missing list is not known to be complete until a scan fills it in ([`take_over_check`]).
+    unchecked: bool,
 }
 
 /// A check running on a worker thread.
@@ -241,22 +221,21 @@ struct Pending {
     epoch: u64,
     worker: JoinHandle<Option<Probes>>,
     then: Then,
-    /// Stops the worker when the check is dropped (replaced, superseded or of another document).
-    stop: StopOnDrop,
-    /// A newer check was asked for while the one superseded worker allowed still ran: this
-    /// worker is stopped and its answers are not used; once it ends, a check of the project as it
-    /// is then starts with `then`.
-    owed: bool,
+    /// Stops the worker when the check is dropped (replaced, taken over or of another document).
+    /// A worker inside a slow file call ends once that call returns: it asks nothing more.
+    _stop: StopOnDrop,
+}
+
+impl Pending {
+    /// Let go of the check, stopping its worker (detached; it asks nothing more). Returns the
+    /// work it still had to do when it was a check of document `epoch`.
+    fn retire(self, epoch: u64) -> Option<Then> {
+        (self.epoch == epoch).then_some(self.then)
+    }
 }
 
 /// Sets its flag when dropped.
 struct StopOnDrop(Arc<AtomicBool>);
-
-impl StopOnDrop {
-    fn stop(&self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
@@ -323,18 +302,8 @@ fn check(s: &mut Session, mut then: Then) -> Checked {
     }
     // A check still running for this document is replaced, but what it still had to do is not
     // dropped: an open's question must survive the import that follows it.
-    if let Some(mut old) = s.media_check.pending.take() {
-        if old.epoch == s.document_epoch && !old.worker.is_finished() && s.media_check.superseded_busy() {
-            // a replaced worker still runs: this one stops too, and the new check waits for it
-            old.then.merge(then);
-            old.stop.stop();
-            old.owed = true;
-            s.media_check.pending = Some(old);
-            return Checked::Running;
-        }
-        if let Some(old_then) = s.media_check.retire(old, s.document_epoch) {
-            then.merge(old_then);
-        }
+    if let Some(old_then) = s.media_check.pending.take().and_then(|old| old.retire(s.document_epoch)) {
+        then.merge(old_then);
     }
     if start(s, then) { Checked::Running } else { Checked::Failed }
 }
@@ -346,7 +315,7 @@ fn start(s: &mut Session, then: Then) -> bool {
     let (project, pool, services, flag) = (s.project.clone(), s.media.clone(), s.services.clone(), stop.clone());
     match std::thread::Builder::new().name("missing-media".into()).spawn(move || probe(&project, &pool, &*services, &flag)) {
         Ok(worker) => {
-            s.media_check.pending = Some(Pending { epoch: s.document_epoch, worker, then, stop: StopOnDrop(stop), owed: false });
+            s.media_check.pending = Some(Pending { epoch: s.document_epoch, worker, then, _stop: StopOnDrop(stop) });
             true
         }
         // never on this thread instead: it may be the interface's, and the share may be slow
@@ -360,6 +329,7 @@ fn start(s: &mut Session, then: Then) -> bool {
 /// A background check that could not finish: the missing list stays as it was, and the user is
 /// told, so nothing reads as "no media missing".
 fn not_checked(s: &mut Session, why: &str) {
+    s.media_check.unchecked = true;
     log::warn!("the missing-media check did not finish: {why}");
     s.error_toast("media.findMissing", "Media files could not be checked; File > Link Media… checks them again");
 }
@@ -393,7 +363,6 @@ impl Session {
     /// document that has since been replaced is dropped; one whose worker panicked is dropped and
     /// the user told.
     pub fn poll_media_check(&mut self) {
-        self.media_check.superseded_busy();
         // a check of another document is dropped before its worker is looked at: a stalled one
         // is stopped and detached, and nothing keeps polling for it
         if self.media_check.pending.as_ref().is_some_and(|p| p.epoch != self.document_epoch) {
@@ -403,12 +372,7 @@ impl Session {
         if !self.media_check.pending.as_ref().is_some_and(|p| p.worker.is_finished()) {
             return;
         }
-        let Some(Pending { worker, then, owed, .. }) = self.media_check.pending.take() else { return };
-        if owed {
-            // its answers predate what was asked for since: check the project as it is now
-            start(self, then);
-            return;
-        }
+        let Some(Pending { worker, then, .. }) = self.media_check.pending.take() else { return };
         // `Err` is a panic on the worker; `None` a stop, which a pending check never gets
         let Ok(Some(probes)) = worker.join() else {
             not_checked(self, "the worker thread stopped");

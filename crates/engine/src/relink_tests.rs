@@ -1125,6 +1125,26 @@ fn a_check_whose_worker_dies_keeps_the_list_and_says_so() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// After a check that did not finish the missing list is not complete: Offline All checks on the
+/// spot instead of acting on it (and reporting nothing made offline).
+#[test]
+fn offline_all_after_a_check_that_died_checks_on_the_spot() {
+    let root = tmp_dir("relink-background-panic-offline-all");
+    let (path, items) = saved_project(&root);
+    std::fs::remove_file(root.join("Media/a.mov")).unwrap();
+    let mut s = Session { services: std::sync::Arc::new(Broken), ..Session::default() };
+    s.media_check.background = true;
+    s.execute("file.open", json!({"path": path})).unwrap();
+    settle(&mut s);
+    assert!(s.offline.missing.is_empty(), "setup: the check died, so nothing is listed");
+    // the share is back
+    s.services = std::sync::Arc::new(crate::FsServices);
+    let r = s.execute("media.offlineAll", json!({})).unwrap();
+    assert!(s.project.item(items[0]).unwrap().as_media().unwrap().offline, "the missing file is made offline: {r}");
+    assert!(r["offline"].as_array().unwrap().contains(&json!(items[0].0)), "{r}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn finding_missing_media_while_the_check_runs_replaces_its_older_answers() {
     let root = tmp_dir("relink-background-superseded");
