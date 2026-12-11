@@ -1359,9 +1359,10 @@ fn opening_takes_no_stat_on_the_calling_thread() {
         if written_over {
             make_movie(&a, DemoScene::Aurora, W, H, 24);
         }
+        // a proxy's pictures are its own size (its source's info is the original's)
         let plays_proxy = |s: &Session| {
-            let src = s.media.source_for(&s.project, item, &*s.services).unwrap();
-            src.info().video.as_ref().unwrap().width == W / 2
+            let frame = s.source(item).unwrap().video_frame(filmcraft_media::FrameRequest { time: filmcraft_time::Tick::ZERO, scale: 1.0 }).unwrap();
+            frame.width == W / 2
         };
         let reads_anew = |s: &Session| s.jobs.iter().filter(|j| j.label == "Checking proxies are up to date").count();
         let before = reads_anew(&s);
