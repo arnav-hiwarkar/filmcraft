@@ -1,15 +1,16 @@
 //! Graphic clips: text and shape layers drawn as vectors straight into the output (no resampling),
 //! with fill, up to two strokes (outer / centre / inner), a background box and a drop shadow.
-//! Each layer is rasterised into a tight premultiplied linear-light image that is cached while
-//! the layer and its transform stay the same.
+//! Each layer is rasterised into a tight premultiplied linear-light image. A byte-capped cache
+//! shares identical rasters across whole-pixel placements.
 //!
 //! [`item_layer_specs`] evaluates a graphic clip's layers the way they are shown: keyframes read
 //! through Responsive Design – Time, per-character style runs, responsive pins resolved (pinned
 //! layers move, pinned shapes resize), and the roll / crawl offset applied to every layer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::DefaultHasher};
+use std::fmt::{self, Write};
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use filmcraft_geom::{Affine, Vec2};
 use filmcraft_project::graphic::{LayerContent, LayerSpec, LinearGradient, ShapeProps, Stroke, StrokeStyle, TextProps, eval_layer};
@@ -411,8 +412,18 @@ fn paint_mixed_gradient(input: MixedGradient<'_>) {
     }
 }
 
-/// Rasterise one layer with layer→device transform `m`, clipped to a `cw`×`ch` canvas.
-pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<LayerRaster> {
+struct RasterPlan {
+    origin: (i32, i32),
+    size: (usize, usize),
+    scale: f32,
+    bounds: [f32; 4],
+    text: Option<Arc<Layout>>,
+    shape: Option<filmcraft_text::Path>,
+    background: Option<filmcraft_text::Path>,
+    shadow_dev: (f32, f32),
+}
+
+fn raster_plan(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<RasterPlan> {
     if !spec.enabled || spec.transform.opacity <= 0.0 {
         return None;
     }
@@ -428,13 +439,13 @@ pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option
         }
         LayerContent::Shape(_) => None,
     };
+    let mut shape = match &spec.content {
+        LayerContent::Shape(sh) => Some(shape_path(sh)),
+        _ => None,
+    };
     let lb = match &text {
         Some(l) => l.bounds,
-        None => layer_local_bounds(spec),
-    };
-    let shape = match &spec.content {
-        LayerContent::Shape(sh) => Some(shape_path(sh).transformed(m)),
-        _ => None,
+        None => shape.as_ref().and_then(filmcraft_text::Path::bounds).map_or([0.0; 4], |(x0, y0, x1, y1)| [x0, y0, x1, y1]),
     };
     let stroke_out = ap
         .strokes
@@ -476,6 +487,22 @@ pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option
     if w * h > 64 << 20 {
         return None;
     }
+    if let Some(p) = &mut shape {
+        p.transform(m);
+    }
+    let background = ap.background.map(|(_, pad, r)| filmcraft_text::Path::round_rect(lb[0] - pad, lb[1] - pad, lb[2] + pad, lb[3] + pad, r).transformed(m));
+    Some(RasterPlan { origin: (x0, y0), size: (w, h), scale: s, bounds: lb, text, shape, background, shadow_dev })
+}
+
+/// Rasterise one layer with layer→device transform `m`, clipped to a `cw`×`ch` canvas.
+pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<LayerRaster> {
+    let plan = raster_plan(spec, m, cw, ch)?;
+    Some(raster_from_plan(spec, m, plan))
+}
+
+fn raster_from_plan(spec: &LayerSpec, m: &Xform, plan: RasterPlan) -> LayerRaster {
+    let RasterPlan { origin: (x0, y0), size: (w, h), scale: s, bounds: lb, text, shape, background, shadow_dev } = plan;
+    let ap = &spec.appearance;
     let mut cover = Mask::new(w, h);
     if let Some(l) = &text {
         render::draw(l, m, &mut cover, (x0, y0));
@@ -486,8 +513,7 @@ pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option
     let stroke_cover = StrokeCoverage { cover: &cover, text: text.as_deref(), transform: m, origin: (x0, y0), scale: s, filled: ap.fill.is_some() };
     let strokes: Vec<_> = ap.strokes.iter().map(|stroke| stroke_cover.prepare(stroke)).collect();
     let outer = |k: u32| k != 1 && k != 2;
-    let bg = ap.background.map(|(c, pad, r)| {
-        let p = filmcraft_text::Path::round_rect(lb[0] - pad, lb[1] - pad, lb[2] + pad, lb[3] + pad, r).transformed(m);
+    let bg = background.zip(ap.background).map(|(p, (c, _, _))| {
         let mut bm = Mask::new(w, h);
         fill_into(&p, &mut bm, -x0 as f32, -y0 as f32);
         (bm, c)
@@ -549,46 +575,236 @@ pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option
     if op < 1.0 {
         px.iter_mut().for_each(|v| *v *= op);
     }
-    Some(LayerRaster { x: x0, y: y0, img: Image { w, h, px } })
+    LayerRaster { x: x0, y: y0, img: Image { w, h, px } }
 }
 
-type Cache = Mutex<HashMap<u64, (u64, Option<Arc<LayerRaster>>)>>;
+// Allow full-canvas 4K rasters to stay cached. In-flight renders and caller
+// references to evicted pixels have their own lifetimes.
+const RASTER_CACHE_BYTES: usize = 256 << 20;
+const RASTER_CACHE_ENTRIES: usize = 96;
 
-fn raster_cache() -> &'static Cache {
-    static C: OnceLock<Cache> = OnceLock::new();
-    C.get_or_init(Default::default)
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum RasterKey {
+    Exact(u64),
+    Relative(u64),
 }
 
-/// [`raster_layer`] through a small cache (static titles re-composite without re-rasterising).
+type CachedRaster = Option<Arc<LayerRaster>>;
+
+struct RasterEntry {
+    last_used: u64,
+    raster: CachedRaster,
+    exact_placement: Option<RasterKey>,
+}
+
+#[derive(Clone, Copy)]
+struct RasterPlacement {
+    raster_key: RasterKey,
+    origin: (i32, i32),
+}
+
+struct RasterCache {
+    entries: HashMap<RasterKey, RasterEntry>,
+    placements: HashMap<RasterKey, RasterPlacement>,
+    bytes: usize,
+    budget: usize,
+    clock: u64,
+}
+
+impl RasterCache {
+    fn new(budget: usize) -> Self {
+        Self { entries: HashMap::new(), placements: HashMap::new(), bytes: 0, budget, clock: 0 }
+    }
+
+    fn get(&mut self, key: RasterKey) -> Option<CachedRaster> {
+        let entry = self.entries.get_mut(&key)?;
+        self.clock += 1;
+        entry.last_used = self.clock;
+        Some(entry.raster.clone())
+    }
+
+    fn get_placement(&mut self, exact: RasterKey, allow_move: bool) -> Option<Option<PlacedRaster>> {
+        if allow_move && let Some(placement) = self.placements.get(&exact).copied() {
+            return self.get(placement.raster_key).map(|hit| hit.map(|raster| PlacedRaster { origin: placement.origin, raster }));
+        }
+        self.get(exact).map(|hit| hit.map(|raster| PlacedRaster { origin: (raster.x, raster.y), raster }))
+    }
+
+    // Remember only the most recent exact placement of each relative entry. A stationary
+    // layer can then skip planning, and the alias never owns a second pixel allocation.
+    fn remember_placement(&mut self, exact: RasterKey, key: RasterKey, origin: (i32, i32)) {
+        let Some(entry) = self.entries.get_mut(&key) else { return };
+        if let Some(old) = entry.exact_placement.replace(exact) {
+            self.placements.remove(&old);
+        }
+        self.placements.insert(exact, RasterPlacement { raster_key: key, origin });
+    }
+
+    fn admit(&mut self, key: RasterKey, raster: CachedRaster) -> CachedRaster {
+        // A different caller may have filled this key while we drew. Keep the first allocation.
+        if let Some(hit) = self.get(key) {
+            return hit;
+        }
+        let bytes = raster_bytes(&raster);
+        if bytes > self.budget {
+            return raster;
+        }
+        while bytes > self.budget - self.bytes || self.entries.len() >= RASTER_CACHE_ENTRIES {
+            let Some(key) = self.entries.iter().min_by_key(|(_, entry)| entry.last_used).map(|(&key, _)| key) else { break };
+            if let Some(old) = self.entries.remove(&key) {
+                if let Some(exact) = old.exact_placement {
+                    self.placements.remove(&exact);
+                }
+                self.bytes -= raster_bytes(&old.raster);
+            }
+        }
+        self.clock += 1;
+        self.bytes += bytes;
+        self.entries.insert(key, RasterEntry { last_used: self.clock, raster: raster.clone(), exact_placement: None });
+        raster
+    }
+}
+
+fn raster_bytes(raster: &CachedRaster) -> usize {
+    raster.as_ref().map_or(0, |r| r.img.px.capacity() * size_of::<f32>())
+}
+
+fn raster_cache() -> &'static Mutex<RasterCache> {
+    static CACHE: OnceLock<Mutex<RasterCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(RasterCache::new(RASTER_CACHE_BYTES)))
+}
+
+struct DebugHash<'a>(&'a mut DefaultHasher);
+
+impl Write for DebugHash<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn appearance_hash(spec: &LayerSpec, m: &Xform) -> DefaultHasher {
+    let mut hash = DefaultHasher::new();
+    // The supplied transform already includes the layer motion. Only opacity is read separately.
+    let _ = write!(DebugHash(&mut hash), "{:?}{:?}", spec.content, spec.appearance);
+    spec.transform.opacity.to_bits().hash(&mut hash);
+    m[..4].iter().for_each(|v| v.to_bits().hash(&mut hash));
+    hash
+}
+
+fn exact_key(mut hash: DefaultHasher, m: &Xform, cw: usize, ch: usize) -> RasterKey {
+    (m[4].to_bits(), m[5].to_bits(), cw, ch).hash(&mut hash);
+    RasterKey::Exact(hash.finish())
+}
+
+impl RasterPlan {
+    fn relative_key(&self, mut hash: DefaultHasher, m: &Xform) -> Option<RasterKey> {
+        let (x0, y0) = self.origin;
+        let phase = [m[4] - m[4].floor(), m[5] - m[5].floor()].map(f32::to_bits);
+        phase.hash(&mut hash);
+        // Clipping sets the mask dimensions used by strokes and blur, even off the canvas.
+        self.size.hash(&mut hash);
+        // Hash the actual mask-space vertices produced after the device-space f32 transform.
+        // Equal translation phases alone cannot prove that the two additions rounded alike.
+        for path in [&self.shape, &self.background].into_iter().flatten() {
+            path.contours.len().hash(&mut hash);
+            for contour in &path.contours {
+                contour.len().hash(&mut hash);
+                for &(x, y) in contour {
+                    ((x + (-x0 as f32)).to_bits(), (y + (-y0 as f32)).to_bits()).hash(&mut hash);
+                }
+            }
+        }
+        if let Some(layout) = &self.text {
+            if !render::is_axis_uniform(m) || !layout.underlines.is_empty() {
+                return None;
+            }
+            for g in &layout.glyphs {
+                if g.size * m[0] < 0.5 {
+                    continue;
+                }
+                // Match draw_run's glyph placement after absolute rounding (including ties).
+                let (x, y) = apply(m, g.x, g.y);
+                let xi = x.floor();
+                (i64::from(xi as i32) - i64::from(x0), i64::from(y.round() as i32) - i64::from(y0), (x - xi).to_bits()).hash(&mut hash);
+            }
+        }
+        Some(RasterKey::Relative(hash.finish()))
+    }
+
+    fn has_only_glyph_masks(&self, m: &Xform) -> bool {
+        self.text.as_ref().is_none_or(|layout| {
+            layout.glyphs.iter().all(|g| {
+                let px = g.size * m[0];
+                let (x, _) = apply(m, g.x, g.y);
+                px < 0.5 || render::glyph_mask(g, px, x - x.floor()).is_some()
+            })
+        })
+    }
+}
+
+/// [`raster_layer`] through a byte-capped cache, with the raster at its original device origin.
 pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<Arc<LayerRaster>> {
-    let mut hs = std::collections::hash_map::DefaultHasher::new();
-    format!("{spec:?}").hash(&mut hs);
-    m.iter().for_each(|v| v.to_bits().hash(&mut hs));
-    (cw, ch).hash(&mut hs);
-    let key = hs.finish();
-    static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if let Some(e) = raster_cache().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
-        e.0 = now;
-        return e.1.clone();
+    cached_raster(raster_cache(), spec, m, (cw, ch), false).map(|placed| placed.raster)
+}
+
+struct PlacedRaster {
+    origin: (i32, i32),
+    raster: Arc<LayerRaster>,
+}
+
+fn cached_raster(cache: &Mutex<RasterCache>, spec: &LayerSpec, m: &Xform, (cw, ch): (usize, usize), allow_move: bool) -> Option<PlacedRaster> {
+    if !spec.enabled || spec.transform.opacity <= 0.0 {
+        return None;
     }
-    let r = raster_layer(spec, m, cw, ch).map(Arc::new);
-    let mut c = raster_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if c.len() >= 96
-        && let Some(k) = c.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| *k)
+    let hash = appearance_hash(spec, m);
+    let exact = exact_key(hash.clone(), m, cw, ch);
+    if let Some(hit) = cache.lock().unwrap_or_else(PoisonError::into_inner).get_placement(exact, allow_move) {
+        return hit;
+    }
+    let Some(plan) = raster_plan(spec, m, cw, ch) else {
+        cache.lock().unwrap_or_else(PoisonError::into_inner).admit(exact, None);
+        return None;
+    };
+    let origin = plan.origin;
+    let mut key = exact;
+    // Gradients sample absolute f32 pixel centres under the inverse transform.
+    if allow_move
+        && spec.appearance.gradient.is_none()
+        && m.iter().all(|v| v.is_finite())
+        && let Some(relative) = plan.relative_key(hash, m)
     {
-        c.remove(&k);
+        {
+            let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(hit) = cache.get(relative) {
+                cache.remember_placement(exact, relative, origin);
+                return hit.map(|raster| PlacedRaster { origin, raster });
+            }
+        }
+        // Oversized glyphs draw absolute outline curves. Only share entries whose keys describe
+        // every glyph mask that was used.
+        if plan.has_only_glyph_masks(m) {
+            key = relative;
+        }
     }
-    c.insert(key, (now, r.clone()));
-    r
+    let raster = Arc::new(raster_from_plan(spec, m, plan));
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let raster = cache.admit(key, Some(raster))?;
+    if key != exact {
+        cache.remember_placement(exact, key, origin);
+    }
+    Some(PlacedRaster { origin, raster })
 }
 
 /// Over-composite a raster at (`r.x` + `dx`, `r.y` + `dy`) onto `img`.
 pub fn composite_raster(img: &mut Image, r: &LayerRaster, dx: i32, dy: i32) {
-    let (rx, ry) = (r.x + dx, r.y + dy);
+    composite_at(img, &r.img, r.x + dx, r.y + dy);
+}
+
+fn composite_at(img: &mut Image, raster: &Image, rx: i32, ry: i32) {
     let (w, h) = (img.w as i32, img.h as i32);
-    let ys = ry.max(0)..(ry + r.img.h as i32).min(h);
-    let xs = rx.max(0)..(rx + r.img.w as i32).min(w);
+    let ys = ry.max(0)..(ry + raster.h as i32).min(h);
+    let xs = rx.max(0)..(rx + raster.w as i32).min(w);
     if ys.is_empty() || xs.is_empty() {
         return;
     }
@@ -596,8 +812,8 @@ pub fn composite_raster(img: &mut Image, r: &LayerRaster, dx: i32, dy: i32) {
     img.px[ys.start as usize * iw * 4..ys.end as usize * iw * 4].par_chunks_mut(iw * 4).enumerate().for_each(|(row_i, row)| {
         let sy = (ys.start + row_i as i32 - ry) as usize;
         for x in xs.clone() {
-            let si = (sy * r.img.w + (x - rx) as usize) * 4;
-            let s = &r.img.px[si..si + 4];
+            let si = (sy * raster.w + (x - rx) as usize) * 4;
+            let s = &raster.px[si..si + 4];
             if s[3] <= 0.0 {
                 continue;
             }
@@ -737,29 +953,214 @@ pub fn render_graphic_layers(effects: &[EffectInstance], t: Tick, canvas: (u32, 
 fn draw_specs(specs: &[LayerSpec], m: &Affine, out: &mut Image) {
     for spec in specs {
         let lm = xform(&m.then_apply(&layer_matrix(spec)));
-        if let Some(r) = raster_layer_cached(spec, &lm, out.w, out.h) {
-            composite_raster(out, &r, 0, 0);
+        if let Some(r) = cached_raster(raster_cache(), spec, &lm, (out.w, out.h), true) {
+            composite_at(out, &r.raster.img, r.origin.0, r.origin.1);
         }
     }
 }
 
 /// All layers composed into one tight image (for the GPU plan): `(image, x, y)` in output pixels.
 pub fn render_graphic_tight(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: usize, h: usize) -> Option<(Image, i32, i32)> {
-    let rasters: Vec<Arc<LayerRaster>> =
-        item_layer_specs(item, mt, canvas).iter().filter_map(|(_, spec)| raster_layer_cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h)).collect();
-    let x0 = rasters.iter().map(|r| r.x).min()?.max(0);
-    let y0 = rasters.iter().map(|r| r.y).min()?.max(0);
-    let x1 = rasters.iter().map(|r| r.x + r.img.w as i32).max()?.min(w as i32);
-    let y1 = rasters.iter().map(|r| r.y + r.img.h as i32).max()?.min(h as i32);
+    let rasters: Vec<_> = item_layer_specs(item, mt, canvas)
+        .iter()
+        .filter_map(|(_, spec)| cached_raster(raster_cache(), spec, &xform(&m.then_apply(&layer_matrix(spec))), (w, h), true))
+        .collect();
+    let x0 = rasters.iter().map(|r| r.origin.0).min()?.max(0);
+    let y0 = rasters.iter().map(|r| r.origin.1).min()?.max(0);
+    let x1 = rasters.iter().map(|r| r.origin.0 + r.raster.img.w as i32).max()?.min(w as i32);
+    let y1 = rasters.iter().map(|r| r.origin.1 + r.raster.img.h as i32).max()?.min(h as i32);
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
     let mut img = Image::new((x1 - x0) as usize, (y1 - y0) as usize);
     for r in &rasters {
-        composite_raster(&mut img, r, -x0, -y0);
+        composite_at(&mut img, &r.raster.img, r.origin.0 - x0, r.origin.1 - y0);
     }
     Some((img, x0, y0))
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod raster_cache_tests {
+    use super::*;
+    use filmcraft_project::graphic::{Shadow, new_shape_layer, new_text_layer};
+
+    const CANVAS: (usize, usize) = (96, 64);
+
+    fn assert_matches_original(cache: &Mutex<RasterCache>, spec: &LayerSpec, m: &Xform) -> PlacedRaster {
+        let (w, h) = CANVAS;
+        let expected = raster_layer(spec, m, w, h).unwrap();
+        let actual = cached_raster(cache, spec, m, CANVAS, true).unwrap();
+        assert_eq!(actual.origin, (expected.x, expected.y));
+        assert_eq!((actual.raster.img.w, actual.raster.img.h), (expected.img.w, expected.img.h));
+        assert_eq!(actual.raster.img.px, expected.img.px);
+
+        let mut reference_frame = Image::new(w, h);
+        let mut cached_frame = Image::new(w, h);
+        composite_raster(&mut reference_frame, &expected, 0, 0);
+        composite_at(&mut cached_frame, &actual.raster.img, actual.origin.0, actual.origin.1);
+        assert!(reference_frame.px.iter().any(|&v| v > 0.0));
+        assert_eq!(cached_frame.px, reference_frame.px);
+        actual
+    }
+
+    #[test]
+    fn whole_pixel_motion_preserves_rasters_and_composited_pixels_at_both_edges() {
+        let cache = Mutex::new(RasterCache::new(RASTER_CACHE_BYTES));
+        let layer = new_shape_layer(0, Vec2::new(0.0, 0.0), Vec2::new(30.0, 18.0), Vec::new());
+        let mut spec = eval_layer(&layer, Tick::ZERO, (96, 64)).unwrap();
+        spec.appearance.shadow = Some(Shadow { color: [0.0, 0.0, 0.0, 0.7], offset: (5.0, 3.0), size: 2.0, blur: 6.0 });
+        let mut m = [1.0, 0.0, 0.0, 1.0, 32.25, 32.25];
+        let start = assert_matches_original(&cache, &spec, &m);
+        m[4] += 8.0;
+        let moved = assert_matches_original(&cache, &spec, &m);
+        assert!(Arc::ptr_eq(&start.raster, &moved.raster));
+        assert_ne!(start.origin, moved.origin);
+        let exact = exact_key(appearance_hash(&spec, &m), &m, CANVAS.0, CANVAS.1);
+        let stationary = cache.lock().unwrap().get_placement(exact, true).flatten().unwrap();
+        assert_eq!(stationary.origin, moved.origin);
+        assert!(Arc::ptr_eq(&stationary.raster, &start.raster));
+        for x in [1.25, 94.25] {
+            m[4] = x;
+            let edge = assert_matches_original(&cache, &spec, &m);
+            let hit = assert_matches_original(&cache, &spec, &m);
+            assert!(Arc::ptr_eq(&edge.raster, &hit.raster));
+        }
+
+        // A rotated gradient samples absolute coordinates and takes the exact-position path.
+        spec.appearance.gradient = Some(LinearGradient { start: [1.0, 0.0, 0.0, 1.0], end: [0.0, 0.5, 1.0, 1.0], angle: 33.0, offset: 18.0 });
+        let left = assert_matches_original(&cache, &spec, &[1.0, 0.23, -0.23, 1.0, 1.25, 32.25]);
+        let right = assert_matches_original(&cache, &spec, &[1.0, 0.23, -0.23, 1.0, 94.25, 32.25]);
+        assert!(!Arc::ptr_eq(&left.raster, &right.raster));
+    }
+
+    #[test]
+    fn whole_pixel_phase_does_not_hide_absolute_vertex_rounding() {
+        let cache = Mutex::new(RasterCache::new(RASTER_CACHE_BYTES));
+        let layer = new_shape_layer(3, Vec2::new(0.0, 0.0), Vec2::new(30.0, 18.0), vec![[0.1, -8.0], [12.0, 0.0], [0.1, 8.0]]);
+        let spec = eval_layer(&layer, Tick::ZERO, (96, 64)).unwrap();
+        let first = assert_matches_original(&cache, &spec, &[1.0, 0.0, 0.0, 1.0, 12.25, 32.25]);
+        let second = assert_matches_original(&cache, &spec, &[1.0, 0.0, 0.0, 1.0, 72.25, 32.25]);
+        assert!(!Arc::ptr_eq(&first.raster, &second.raster));
+    }
+
+    fn assert_cache_accounting(cache: &RasterCache) {
+        assert_eq!(cache.bytes, cache.entries.values().map(|entry| raster_bytes(&entry.raster)).sum::<usize>());
+        assert!(cache.bytes <= cache.budget);
+        assert!(cache.entries.len() <= RASTER_CACHE_ENTRIES);
+        assert!(cache.placements.len() <= cache.entries.len());
+        for (exact, placement) in &cache.placements {
+            assert!(cache.entries.get(&placement.raster_key).is_some_and(|entry| entry.exact_placement == Some(*exact)));
+        }
+    }
+
+    #[test]
+    fn animated_title_stays_within_the_cache_budget() {
+        let layer = new_text_layer("Title", Vec2::new(0.0, 0.0), 18.0);
+        let mut spec = eval_layer(&layer, Tick::ZERO, (96, 64)).unwrap();
+        let mut m = [1.0, 0.0, 0.0, 1.0, 8.25, 32.0];
+        let first = raster_layer(&spec, &m, CANVAS.0, CANVAS.1).unwrap();
+        let budget = 3 * first.img.px.capacity() * size_of::<f32>();
+        let cache = Mutex::new(RasterCache::new(budget));
+
+        for frame in 0..16 {
+            m[4] = 8.25 + frame as f32 * 0.5;
+            spec.transform.opacity = 1.0 - frame as f32 / 32.0;
+            let actual = assert_matches_original(&cache, &spec, &m);
+            let cache = cache.lock().unwrap();
+            assert!(cache.bytes >= actual.raster.img.px.capacity() * size_of::<f32>());
+            assert_cache_accounting(&cache);
+        }
+        assert!(cache.lock().unwrap().entries.len() < 16);
+
+        let first = assert_matches_original(&cache, &spec, &[1.0, 0.0, 0.0, 1.0, 8.25, 24.0]);
+        let moved = assert_matches_original(&cache, &spec, &[1.0, 0.0, 0.0, 1.0, 8.25, 32.0]);
+        assert!(Arc::ptr_eq(&first.raster, &moved.raster));
+        for x in [-3.75, 87.25] {
+            assert_matches_original(&cache, &spec, &[1.0, 0.0, 0.0, 1.0, x, 32.0]);
+        }
+        assert_cache_accounting(&cache.lock().unwrap());
+    }
+
+    /// A title animated half across each canvas edge in turn, with sub-pixel and whole-pixel
+    /// steps: every frame's raster and composited pixels equal the uncached raster, and the
+    /// cache-owned bytes stay within a budget of two full rasters.
+    #[test]
+    fn title_moving_across_every_canvas_edge_matches_uncached_pixels_within_budget() {
+        let layer = new_text_layer("Title", Vec2::new(0.0, 0.0), 18.0);
+        let spec = eval_layer(&layer, Tick::ZERO, (96, 64)).unwrap();
+        let [x0, y0, x1, y1] = layer_local_bounds(&spec);
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let (w, h) = (CANVAS.0 as f32, CANVAS.1 as f32);
+        let centre = [w / 2.0 - cx, h / 2.0 - cy];
+        let budget = 2 * raster_layer(&spec, &[1.0, 0.0, 0.0, 1.0, centre[0], centre[1]], CANVAS.0, CANVAS.1).unwrap().img.px.capacity() * size_of::<f32>();
+        let cache = Mutex::new(RasterCache::new(budget));
+
+        // Text centred on the left, top, right and bottom edge.
+        let edges = [[-cx, centre[1]], [centre[0], -cy], [w - cx, centre[1]], [centre[0], h - cy]];
+        for [ex, ey] in edges {
+            for (dx, dy) in [(0.25, 0.25), (1.25, 0.25), (0.25, 1.25), (-0.75, -0.75), (0.6, 0.35)] {
+                let m = [1.0, 0.0, 0.0, 1.0, ex + dx, ey + dy];
+                assert_matches_original(&cache, &spec, &m);
+                assert_cache_accounting(&cache.lock().unwrap());
+            }
+        }
+    }
+
+    fn raster_with_capacity(capacity: usize) -> Arc<LayerRaster> {
+        let mut px = Vec::with_capacity(capacity);
+        px.extend([0.0; 4]);
+        Arc::new(LayerRaster { x: 0, y: 0, img: Image { w: 1, h: 1, px } })
+    }
+
+    #[test]
+    fn a_full_4k_raster_allocation_can_be_reused() {
+        let mut cache = RasterCache::new(RASTER_CACHE_BYTES);
+        // Reserve a 4K float raster's storage without touching every page.
+        let raster = raster_with_capacity(4096 * 2160 * 4);
+        let key = RasterKey::Exact(1);
+        cache.admit(key, Some(raster.clone()));
+        assert!(Arc::ptr_eq(&cache.get(key).flatten().unwrap(), &raster));
+        assert_cache_accounting(&cache);
+    }
+
+    #[test]
+    fn cache_admission_charges_capacity_and_deduplicates_concurrent_fills() {
+        use std::sync::Barrier;
+
+        let budget = 64 * size_of::<f32>();
+        let cache = Mutex::new(RasterCache::new(budget));
+        let barrier = Barrier::new(2);
+        let key = RasterKey::Exact(1);
+        let (a, b) = std::thread::scope(|scope| {
+            let fill = || {
+                assert!(cache.lock().unwrap().get(key).is_none());
+                let raster = raster_with_capacity(48);
+                barrier.wait();
+                cache.lock().unwrap().admit(key, Some(raster)).unwrap()
+            };
+            let a = scope.spawn(fill);
+            let b = scope.spawn(fill);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert!(Arc::ptr_eq(&a, &b));
+
+        let mut cache = cache.lock().unwrap();
+        assert_eq!(cache.bytes, a.img.px.capacity() * size_of::<f32>());
+        let oversized = RasterKey::Exact(2);
+        assert!(cache.admit(oversized, Some(raster_with_capacity(96))).is_some());
+        assert!(cache.get(oversized).is_none());
+        assert!(cache.get(key).is_some());
+        assert_cache_accounting(&cache);
+
+        cache.admit(RasterKey::Exact(3), Some(raster_with_capacity(48)));
+        assert!(cache.get(key).is_none());
+        assert_cache_accounting(&cache);
+        for key in 4..(4 + RASTER_CACHE_ENTRIES as u64 * 2) {
+            cache.admit(RasterKey::Exact(key), None);
+            assert_cache_accounting(&cache);
+        }
+    }
+}
