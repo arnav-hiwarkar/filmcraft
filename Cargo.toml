@@ -84,6 +84,9 @@ craft-media-source = { version = "0.1.0", git = "https://github.com/arnav-hiwark
 craft-audio = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "18e4dc6596b2053cc9b665de6c602562a8391618", default-features = false, features = ["aac-decode", "aac-encode", "rayon", "ac3-decode", "mpa-decode", "mp3-decode", "decode-native", "symphonia", "opus-decode", "flac-decode", "flac-encode", "mp3-encode"] }
 # The video codecs (including H.264 encode, APV encode, ProRes, DNxHD / DNxHR and decoders), on the same commit as craft-media.
 craft-video = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "18e4dc6596b2053cc9b665de6c602562a8391618", features = ["h264-decode", "h264-encode", "hevc-decode", "vp9-decode", "av1-decode", "vp8-decode", "mpeg2", "apv", "prores", "dnx", "threads"] }
+# The shared encoder registry (engine choice and its reasons) and the shared export report.
+craft-encode = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "18e4dc6596b2053cc9b665de6c602562a8391618", features = ["h264"] }
+craft-export-core = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "18e4dc6596b2053cc9b665de6c602562a8391618" }
 # Exact time, EDL / ALE and the interchange report; serde for the project file's time fields.
 craft-timeline = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "18e4dc6596b2053cc9b665de6c602562a8391618" }
 craft-time = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "18e4dc6596b2053cc9b665de6c602562a8391618" }

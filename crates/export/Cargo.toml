@@ -18,6 +18,8 @@ craft-tga = { workspace = true }
 craft-tiff = { workspace = true, features = ["plain-rgba16"] }
 craft-dpx = { workspace = true }
 craft-video = { workspace = true }
+craft-encode = { workspace = true }
+craft-export-core = { workspace = true }
 filmcraft-time = { workspace = true }
 filmcraft-frame = { workspace = true }
 filmcraft-color = { workspace = true }

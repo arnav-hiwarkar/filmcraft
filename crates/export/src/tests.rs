@@ -893,6 +893,22 @@ fn h264_input_converted_ahead_encodes_to_the_same_packets() {
     assert!(plain == encode_all(true), "converting ahead changed the packets");
 }
 
+/// A software H.264 export resolves through the craft-encode registry and its report says which
+/// engine took it; an encoder outside the registry (ProRes) records none.
+#[test]
+fn the_report_records_the_craft_encode_engine() {
+    let (p, seq, m) = project();
+    let h264 = ExportSettings { format: Format::H264, path: tmp("engine.mp4"), ..Default::default() };
+    let r = export(&p, seq, &h264, &m, &Progress::default()).unwrap();
+    let engine = r.engine.as_ref().expect("H.264 resolved through craft-encode");
+    assert_eq!(engine.encoder, "cv.h264");
+    assert!(!engine.reason.is_empty());
+    assert_eq!(serde_json::to_value(&r).unwrap()["engine"]["encoder"], "cv.h264");
+    let r = export(&p, seq, &ExportSettings { format: Format::ProRes, path: tmp("engine.mov"), ..Default::default() }, &m, &Progress::default()).unwrap();
+    assert!(r.engine.is_none());
+    assert!(serde_json::to_value(&r).unwrap().get("engine").is_none());
+}
+
 /// The report names the video encoder that ran. An export that asked for hardware encoding and got
 /// the software encoder says so: a two-pass H.264 export with Hardware encoding Auto came out of the
 /// software encoder with nothing saying that NVENC had not run. No hardware encoder is registered

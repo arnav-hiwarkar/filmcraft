@@ -56,6 +56,12 @@ pub trait VideoEncoder: Send {
     fn hardware(&self) -> Option<&'static str> {
         None
     }
+    /// The craft-encode engine this encoder resolved to, why, and which engines declined first:
+    /// what the export's [`crate::Report::engine`] records. `None` for encoders that do not
+    /// resolve through craft-encode.
+    fn selection(&self) -> Option<craft_export_core::report::EngineSelection> {
+        None
+    }
 }
 
 /// Audio encoder (AAC) plugged in by codec crates; PCM is built in.
