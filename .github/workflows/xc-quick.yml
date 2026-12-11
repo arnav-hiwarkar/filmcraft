@@ -50,6 +50,10 @@ jobs:
       - name: Unreached Rust files
         if: matrix.leg == 'lint'
         uses: arnav-hiwarkar/craft-common-actions/actions/unreached-rs@1d75b991611e03e9559432467b890d4b8ccba6cb
+        with:
+          # Probe sources the xc-* workflows copy into a crate before building (xc-m21.yml).
+          allow: |
+            .github/xc/**/*.rs
       # Packaging lint's no-build job (packaging-lint.yml, nightly-source-contract), for a change it covers.
       - name: Nightly source contracts
         if: matrix.leg == 'lint' && github.event_name == 'pull_request'

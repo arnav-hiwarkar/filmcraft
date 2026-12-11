@@ -622,6 +622,8 @@ struct LayerKey<'a> {
     fixed: String,
     /// How close to the clip's end a window must come for the duration to reach it.
     tail: Tick,
+    /// Whether the end dependency needs slack past the last frame read.
+    end_slack: bool,
     /// A nested sequence keyed by the range the window shows (None: not a nest, or keyed whole).
     nest: Option<(&'a Sequence, &'a str)>,
     reach: Reach,
@@ -735,7 +737,9 @@ fn layer_key<'a>(project: &'a Project, it: &'a TrackItem, seq_name: &'a str, dep
     } else {
         Reads::Instant
     };
-    LayerKey { it, reads, fixed: h.hex(), tail, nest, reach: scan.reach, depth }
+    let speed_ramp = it.effect("time_remap").is_some_and(|e| e.enabled && e.param("speed").is_some_and(Param::is_animated));
+    let end_slack = nest.is_some() || matches!(reads, Reads::Radius(_)) || !it.time_interpolation.is_default() || speed_ramp || it.reverse;
+    LayerKey { it, reads, fixed: h.hex(), tail, end_slack, nest, reach: scan.reach, depth }
 }
 
 /// Hash layer `k` as a window shows it: positions relative to `origin`, frames sampled at
@@ -749,8 +753,10 @@ fn key_window(h: &mut Fnv128, project: &Project, k: &LayerKey, origin: Tick, (fi
         Reads::Radius(r) => r,
     };
     let (ra, rb) = (first - r, last + r);
-    // two frames of slack past the last sample before the clip's duration is left out
-    if it.end() <= rb + frame + frame + k.tail {
+    // A forward, frame-sampled layer only needs its end in the key when the read range reaches it.
+    // Keep the conservative slack for nests, temporal effects and time interpolation or remapping.
+    let end_reach = if k.end_slack { rb + frame + frame + k.tail } else { rb };
+    if it.end() <= end_reach {
         h.json(&("end", it.end() - origin));
     }
     // keyframes are read at effect time (`effect_time_at`, linear in timeline time); one frame of

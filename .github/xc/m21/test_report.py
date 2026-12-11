@@ -96,6 +96,27 @@ class ReportGate(unittest.TestCase):
 
         self.assertEqual(both(broad), [])
 
+    def test_local_edit_cap_includes_regridded_windows_in_either_head(self):
+        first = run()
+        row = first["rows"][0]
+        row["edit"] = "Tail trim"
+        row["counts"].update(rekeyed=2, rekeyed_frames=90)
+        row["checks"].update(regridded_windows=1, unaffected_windows=88)
+        self.assertEqual(gate(first, deepcopy(first)), [])
+
+        over_cap = deepcopy(first)
+        row = over_cap["rows"][0]
+        row["counts"].update(rekeyed=3, rekeyed_frames=120)
+        row["checks"].update(regridded_windows=2, unaffected_windows=87)
+        for left, right, rejected_runs in [
+            (over_cap, over_cap, ["head 1", "head 2"]),
+            (over_cap, first, ["head 1"]),
+            (first, over_cap, ["head 2"]),
+        ]:
+            with self.subTest(rejected_runs=rejected_runs):
+                cap_failures = [failure.split(",")[0] for failure in gate(left, right) if "local edit cap" in failure]
+                self.assertEqual(cap_failures, rejected_runs)
+
     def test_regridded_and_removed_windows_are_reported_not_failed(self):
         def trim(row):
             row["checks"].update(regridded_windows=1, removed_windows=1)
