@@ -390,10 +390,11 @@ pub fn main(args: &[String]) -> Result<(), String> {
         c.args(a);
         c
     };
+    // --keep-going: one run reports every crate's warnings, not only the first failing crate's.
     let clippy: &[&str] = if locked {
-        &["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]
+        &["clippy", "--workspace", "--all-targets", "--locked", "--keep-going", "--", "-D", "warnings"]
     } else {
-        &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
+        &["clippy", "--workspace", "--all-targets", "--keep-going", "--", "-D", "warnings"]
     };
     let tests = || {
         let selection = Selection::from_env(|k| std::env::var(k).ok())?;

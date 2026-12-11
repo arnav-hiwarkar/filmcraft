@@ -4,8 +4,8 @@
 //! uploaded as textures (Y/Cb/Cr planes stay YUV — conversion to linear RGB happens per pixel in
 //! the shader), drawn as a transformed quad with premultiplied "over" blending into a Rgba16Float
 //! accumulator, then resolved over black into a gamma-encoded `Rgba8Unorm` texture that the UI
-//! registers as a native texture. Uploads are cached by pixel-buffer identity, so a paused frame or
-//! a still costs nothing.
+//! registers as a native texture. The monitor caches uploads by pixel-buffer identity so it can
+//! reuse textures for a paused frame or still. Export uploads live through their draw submission.
 //!
 //! Every blend mode of [`filmcraft_render::Blend`] runs here. Normal and Dissolve (whose per-pixel
 //! pattern is the CPU's 64-bit hash, reproduced in WGSL) use fixed-function "over" blending. The
@@ -34,7 +34,9 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use filmcraft_color::{Matrix, Range, Transfer};
-use filmcraft_frame::{Chroma, PixelData, VideoFrame};
+#[cfg(test)]
+use filmcraft_frame::Chroma;
+use filmcraft_frame::{PixelData, VideoFrame};
 use filmcraft_render::Blend;
 use filmcraft_render::plan::{DeviceCaps, FramePlan, PlanLayer, PlanStep};
 
@@ -53,7 +55,20 @@ pub use mask::GpuMask;
 pub const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-struct Uploaded {
+#[derive(Clone, Copy)]
+enum UploadPolicy {
+    Cached,
+    FrameLocal,
+}
+
+type UploadKey = (usize, u32, u32);
+
+enum LayerUpload {
+    Cached(UploadKey),
+    FrameLocal(Box<UploadTextures>),
+}
+
+struct UploadTextures {
     /// Y, Cb, Cr (or the RGBA texture) and the alpha plane (the dummy texture when there is none).
     views: [wgpu::TextureView; 4],
     kind: u32,
@@ -61,6 +76,10 @@ struct Uploaded {
     /// Multiplier from the alpha texture's sample to alpha 0..1; 0 when the frame has no alpha plane.
     alpha_scale: f32,
     chroma: (u32, u32),
+}
+
+struct Uploaded {
+    textures: UploadTextures,
     last_used: u64,
     /// The uploaded pixel buffers, kept alive while cached: the cache key is the buffer address,
     /// and a freed buffer's address can be reused by a different frame (stale texture).
@@ -608,8 +627,8 @@ impl GpuCompositor {
         t.create_view(&Default::default())
     }
 
-    /// Upload (or reuse) the textures of a frame, using `prep` when it was converted beforehand.
-    fn upload(&mut self, f: &VideoFrame, prep: Option<&Prepared>) -> (usize, u32, u32) {
+    /// Reuse monitor textures across frames while their pixel buffers remain cached.
+    fn upload_cached(&mut self, f: &VideoFrame, prep: Option<&Prepared>) -> UploadKey {
         let id = match &f.data {
             PixelData::Rgba8(d) => Arc::as_ptr(d) as *const u8 as usize,
             PixelData::RgbaF32(d) => Arc::as_ptr(d) as *const u8 as usize,
@@ -622,21 +641,21 @@ impl GpuCompositor {
             u.last_used = self.clock;
             return key;
         }
+        let textures = self.upload(f, prep);
+        self.uploads.insert(key, Uploaded { textures, last_used: self.clock, _pixels: f.data.clone() });
+        self.evict_uploads();
+        key
+    }
+
+    /// Upload textures using `prep` when the texels were converted beforehand.
+    fn upload(&mut self, f: &VideoFrame, prep: Option<&Prepared>) -> UploadTextures {
         let (w, h) = (f.width, f.height);
         let d0 = self.dummy.clone();
         let dummy = || d0.clone();
-        let up = match &f.data {
+        match &f.data {
             PixelData::Rgba8(d) => {
                 let v = self.plane_texture(w, h, wgpu::TextureFormat::Rgba8UnormSrgb, d, 4);
-                Uploaded {
-                    views: [v, dummy(), dummy(), dummy()],
-                    kind: 0,
-                    code_scale: 1.0,
-                    alpha_scale: 0.0,
-                    chroma: (w, h),
-                    last_used: self.clock,
-                    _pixels: f.data.clone(),
-                }
+                UploadTextures { views: [v, dummy(), dummy(), dummy()], kind: 0, code_scale: 1.0, alpha_scale: 0.0, chroma: (w, h) }
             }
             PixelData::RgbaF32(d) => {
                 let owned;
@@ -648,15 +667,7 @@ impl GpuCompositor {
                     }
                 };
                 let v = self.plane_texture(w, h, wgpu::TextureFormat::Rgba16Float, half, 8);
-                Uploaded {
-                    views: [v, dummy(), dummy(), dummy()],
-                    kind: 1,
-                    code_scale: 1.0,
-                    alpha_scale: 0.0,
-                    chroma: (w, h),
-                    last_used: self.clock,
-                    _pixels: f.data.clone(),
-                }
+                UploadTextures { views: [v, dummy(), dummy(), dummy()], kind: 1, code_scale: 1.0, alpha_scale: 0.0, chroma: (w, h) }
             }
             PixelData::Yuv8 { planes, chroma, alpha } => {
                 let (sx, sy) = chroma.shifts();
@@ -666,15 +677,7 @@ impl GpuCompositor {
                 let v = self.plane_texture(cw, ch, wgpu::TextureFormat::R8Unorm, &planes[2], 1);
                 let a = alpha.as_ref().map(|a| self.plane_texture(w, h, wgpu::TextureFormat::R8Unorm, a, 1));
                 let alpha_scale = if a.is_some() { 1.0 } else { 0.0 };
-                Uploaded {
-                    views: [y, u, v, a.unwrap_or_else(dummy)],
-                    kind: 2,
-                    code_scale: 255.0,
-                    alpha_scale,
-                    chroma: (cw, ch),
-                    last_used: self.clock,
-                    _pixels: f.data.clone(),
-                }
+                UploadTextures { views: [y, u, v, a.unwrap_or_else(dummy)], kind: 2, code_scale: 255.0, alpha_scale, chroma: (cw, ch) }
             }
             PixelData::Yuv16 { planes, chroma, bits, alpha } => {
                 let (sx, sy) = chroma.shifts();
@@ -705,21 +708,9 @@ impl GpuCompositor {
                     (y, u, v, a, scale, scale / (scale - 1.0))
                 };
                 let alpha_scale = if a.is_some() { alpha_scale } else { 0.0 };
-                let _ = Chroma::C420;
-                Uploaded {
-                    views: [y, u, v, a.unwrap_or_else(dummy)],
-                    kind: 2,
-                    code_scale,
-                    alpha_scale,
-                    chroma: (cw, ch),
-                    last_used: self.clock,
-                    _pixels: f.data.clone(),
-                }
+                UploadTextures { views: [y, u, v, a.unwrap_or_else(dummy)], kind: 2, code_scale, alpha_scale, chroma: (cw, ch) }
             }
-        };
-        self.uploads.insert(key, up);
-        self.evict_uploads();
-        key
+        }
     }
 
     /// Keep the most recent uploads (enough for several stacked layers + playback lookahead).
@@ -734,14 +725,13 @@ impl GpuCompositor {
     }
 
     /// The source description of an uploaded frame.
-    fn src_info(&self, f: &VideoFrame, key: (usize, u32, u32)) -> Option<SrcInfo> {
-        let up = self.uploads.get(&key)?;
+    fn src_info(f: &VideoFrame, up: &UploadTextures) -> SrcInfo {
         let code_levels = match &f.data {
             PixelData::Yuv8 { .. } => 256.0,
             PixelData::Yuv16 { bits, .. } => (*bits as f32).exp2(),
             _ => 1.0,
         };
-        Some(SrcInfo {
+        SrcInfo {
             kind: up.kind,
             code_scale: up.code_scale,
             code_levels,
@@ -750,7 +740,7 @@ impl GpuCompositor {
             size: (f.width, f.height),
             color: f.color,
             input: None,
-        })
+        }
     }
 
     /// The uniforms drawing `frame` onto `fx`'s working image: box-decimated, then turned.
@@ -873,10 +863,17 @@ impl GpuCompositor {
     /// [`composite`](Self::composite) with texel conversions already done by [`prepare`] (the
     /// result is identical; only the upload work on this thread differs).
     pub fn composite_prepared(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>) -> (wgpu::TextureView, (u32, u32)) {
-        self.render_plan(plan, prep, true, true)
+        self.render_plan(plan, prep, true, true, UploadPolicy::Cached)
     }
 
-    fn render_plan(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>, clear: bool, resolve: bool) -> (wgpu::TextureView, (u32, u32)) {
+    fn render_plan(
+        &mut self,
+        plan: &FramePlan,
+        prep: Option<&PreparedPlan>,
+        clear: bool,
+        resolve: bool,
+        upload_policy: UploadPolicy,
+    ) -> (wgpu::TextureView, (u32, u32)) {
         let owned;
         let (w, h, layers): (u32, u32, &[PlanLayer]) = match plan {
             FramePlan::Layers { width, height, layers } => (*width as u32, *height as u32, layers.as_slice()),
@@ -895,7 +892,7 @@ impl GpuCompositor {
                     [PlanLayer { frame: Arc::new(frame), matrix: filmcraft_geom::Affine::IDENTITY, opacity: 1.0, blend: Blend::Normal, fx: None, input: None }];
                 (img.w as u32, img.h as u32, &owned[..])
             }
-            FramePlan::Composite { width, height, steps } => return self.composite_steps(*width, *height, steps, prep, resolve),
+            FramePlan::Composite { width, height, steps } => return self.composite_steps(*width, *height, steps, prep, resolve, upload_policy),
         };
         let (w, h) = (w.max(1), h.max(1));
         let accum_view = Self::target(&self.device, &mut self.accum, w, h, ACCUM_FORMAT, wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST);
@@ -921,14 +918,18 @@ impl GpuCompositor {
             .collect();
         let resolved: Vec<&PlanLayer> = layers.iter().zip(&cpu_fx).map(|(l, c)| c.as_ref().unwrap_or(l)).collect();
         let layers = resolved;
-        let keys: Vec<(usize, u32, u32)> = layers
+        // Keep frame-local textures alive through submission without retaining decoder buffers.
+        let uploads: Vec<LayerUpload> = layers
             .iter()
             .enumerate()
             .map(|(i, l)| {
                 let p = prep.and_then(|p| if matches!(plan, FramePlan::Image(_)) { p.image.as_ref() } else { p.layers.get(i).and_then(Option::as_ref) });
                 // (texels converted beforehand belong to the plan's own frame)
                 let p = if cpu_fx.get(i).is_some_and(Option::is_some) { None } else { p };
-                self.upload(&l.frame, p)
+                match upload_policy {
+                    UploadPolicy::Cached => LayerUpload::Cached(self.upload_cached(&l.frame, p)),
+                    UploadPolicy::FrameLocal => LayerUpload::FrameLocal(Box::new(self.upload(&l.frame, p))),
+                }
             })
             .collect();
         // (bind group, None for a fixed-function layer or Some(region of the accumulator to copy
@@ -939,21 +940,28 @@ impl GpuCompositor {
         if let Some(f) = self.fx.as_mut() {
             f.begin_frame();
         }
-        for (l, k) in layers.iter().zip(&keys) {
-            // (every frame was just uploaded; a missing upload draws transparent texels)
-            let src = self.src_info(&l.frame, *k).unwrap_or(SrcInfo {
-                kind: 1,
-                code_scale: 1.0,
-                code_levels: 1.0,
-                alpha: 0.0,
-                chroma: (1, 1),
-                size: (l.frame.width, l.frame.height),
-                color: l.frame.color,
-                input: None,
-            });
+        for (l, upload) in layers.iter().zip(&uploads) {
+            let textures = match upload {
+                LayerUpload::Cached(key) => self.uploads.get(key).map(|entry| &entry.textures),
+                LayerUpload::FrameLocal(textures) => Some(textures.as_ref()),
+            };
+            // A monitor upload evicted by later layers draws transparent texels.
+            let src = textures.map_or(
+                SrcInfo {
+                    kind: 1,
+                    code_scale: 1.0,
+                    code_levels: 1.0,
+                    alpha: 0.0,
+                    chroma: (1, 1),
+                    size: (l.frame.width, l.frame.height),
+                    color: l.frame.color,
+                    input: None,
+                },
+                |up| Self::src_info(&l.frame, up),
+            );
             // HDR / wide-gamut Y'CbCr: the planner's input transform, in the shader (#965)
             let src = SrcInfo { input: l.input.as_ref().filter(|_| src.kind == 2).and_then(|t| t.gpu_params()), ..src };
-            let views = self.uploads.get(k).map_or_else(|| std::array::from_fn(|_| self.dummy.clone()), |up| up.views.clone());
+            let views = textures.map_or_else(|| std::array::from_fn(|_| self.dummy.clone()), |up| up.views.clone());
             let job = match &l.fx {
                 Some(lfx) => {
                     // the source drawn onto the working image (box-decimated by n, as the CPU decodes)
@@ -1104,10 +1112,11 @@ impl GpuCompositor {
         steps: &[PlanStep],
         prep: Option<&PreparedPlan>,
         resolve: bool,
+        upload_policy: UploadPolicy,
     ) -> (wgpu::TextureView, (u32, u32)) {
         let cpu = |c: &mut Self| {
             let plan = FramePlan::Composite { width, height, steps: steps.to_vec() };
-            c.render_plan(&FramePlan::Image(filmcraft_render::plan::execute_cpu(&plan)), None, true, resolve)
+            c.render_plan(&FramePlan::Image(filmcraft_render::plan::execute_cpu(&plan)), None, true, resolve, upload_policy)
         };
         if steps.iter().any(|s| matches!(s, PlanStep::Transition { effect, .. } if !filmcraft_render::plan::gpu_transition(&effect.effect))) {
             self.cpu_transitions += 1;
@@ -1125,7 +1134,7 @@ impl GpuCompositor {
             f.begin_frame();
         }
         let empty = FramePlan::Layers { width, height, layers: Vec::new() };
-        let (canvas, dims) = self.render_plan(&empty, None, true, false);
+        let (canvas, dims) = self.render_plan(&empty, None, true, false, upload_policy);
         let mut children = prep.map(|p| p.children.iter());
         // counted once the frame is done on the GPU: a frame that falls back to the CPU half way
         // throws away the steps drawn so far
@@ -1134,7 +1143,7 @@ impl GpuCompositor {
             match step {
                 PlanStep::Layers(layers) => {
                     let p = children.as_mut().and_then(Iterator::next);
-                    self.render_plan(&FramePlan::Layers { width, height, layers: layers.clone() }, p, false, false);
+                    self.render_plan(&FramePlan::Layers { width, height, layers: layers.clone() }, p, false, false, upload_policy);
                 }
                 PlanStep::Transition { inputs, effect, progress, scale, blend } => {
                     let mut views = [self.dummy.clone(), self.dummy.clone()];
@@ -1142,7 +1151,7 @@ impl GpuCompositor {
                         let p = children.as_mut().and_then(Iterator::next);
                         // Isolate each clip; queued draws keep the parent accumulator and blend order.
                         std::mem::swap(&mut self.accum, &mut self.transition_inputs[index]);
-                        let (view, _) = self.render_plan(&FramePlan::Layers { width, height, layers: layers.clone() }, p, true, false);
+                        let (view, _) = self.render_plan(&FramePlan::Layers { width, height, layers: layers.clone() }, p, true, false, upload_policy);
                         std::mem::swap(&mut self.accum, &mut self.transition_inputs[index]);
                         views[index] = view;
                     }
@@ -1172,7 +1181,7 @@ impl GpuCompositor {
         }
         self.gpu_transitions += transitions;
         self.gpu_adjustments += adjustments;
-        let out = self.render_plan(&empty, None, false, resolve);
+        let out = self.render_plan(&empty, None, false, resolve, upload_policy);
         if let Some(f) = self.fx.as_mut() {
             f.end_frame();
         }
@@ -1288,7 +1297,7 @@ impl GpuCompositor {
     /// None on a failed read-back.
     pub fn render_export_prepared(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>) -> Option<(u32, u32, Vec<f32>)> {
         let t = std::time::Instant::now();
-        self.render_plan(plan, prep, true, false);
+        self.render_plan(plan, prep, true, false, UploadPolicy::FrameLocal);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-composite-export") });
         let size = self.copy_accumulator(&mut enc)?;
         let submission = self.queue.submit([enc.finish()]);
@@ -1300,9 +1309,10 @@ impl GpuCompositor {
     /// applied, read back as linear premultiplied RGBA f32 (what `LayerFx` ops produce on the
     /// CPU from the same frame). None when the working image does not fit in a texture.
     pub fn effect_image(&mut self, frame: &VideoFrame, fx: &filmcraft_render::plan::LayerFx) -> Option<(u32, u32, Vec<f32>)> {
-        let key = self.upload(frame, None);
-        let src = self.src_info(frame, key)?;
-        let views = self.uploads.get(&key)?.views.clone();
+        let key = self.upload_cached(frame, None);
+        let textures = &self.uploads.get(&key)?.textures;
+        let src = Self::src_info(frame, textures);
+        let views = textures.views.clone();
         let (w, h) = (fx.size.0.max(1), fx.size.1.max(1));
         let su = Self::fx_source_uniforms(&src, frame, fx);
         let sbuf = self.uniform_buffer(&su);
@@ -1449,7 +1459,7 @@ impl GpuCompositor {
     /// [`render_export_prepared`]: Self::render_export_prepared
     pub fn render_export_rgba8_prepared(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>) -> Option<(u32, u32, Vec<u8>)> {
         let t = std::time::Instant::now();
-        self.render_plan(plan, prep, true, false);
+        self.render_plan(plan, prep, true, false, UploadPolicy::FrameLocal);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-composite-export-rgba8") });
         self.resolve_export_rgba8(&mut enc)?;
         let size = self.copy_output(&mut enc)?;
