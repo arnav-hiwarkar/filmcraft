@@ -171,22 +171,11 @@ pub(crate) fn scan_items<'a>(items: impl IntoIterator<Item = &'a filmcraft_proje
 /// no later poll puts its older answers back.
 pub fn refresh(s: &mut Session) -> Vec<Missing> {
     let pending = s.media_check.pending.take();
-    let mut then = pending.and_then(|p| p.retire(s.document_epoch));
-    if std::mem::take(&mut s.media_check.saved_reads) {
-        then.get_or_insert_with(Then::default).saved_reads = true;
-    }
-    let (pool, services) = (s.media.clone(), s.services.clone());
-    let mut asked: HashMap<String, bool> = HashMap::new();
-    let mut exists = |path: &str| *asked.entry(path.to_string()).or_insert_with(|| file_exists(&pool, &*services, path));
-    let mut list = scan_items(s.project.items.values(), &mut exists);
+    let then = pending.and_then(|p| p.retire(s.document_epoch));
+    let list = scan(&s.project, &s.media, &*s.services);
     remember(s, &list);
     if let Some(then) = then {
-        let saved_reads = then.saved_reads;
-        finish(s, &list, then, None);
-        // a proxy is listed out of date by the records the open's reads gave
-        if saved_reads {
-            list = scan_items(s.project.items.values(), &mut exists);
-        }
+        finish(s, &list, then, Session::read_anew);
     }
     list
 }
@@ -215,8 +204,8 @@ pub(crate) struct ToAsk {
     /// Each media file not made offline, in project order: its stored path and the file the pool
     /// opens there (None: a path it does not follow, which is missing), and the same of its proxy.
     files: Vec<(Followed, Option<Followed>)>,
-    /// The stored paths whose stats the check's work needs ([`to_look`]), with the files the pool
-    /// opens there.
+    /// The stored paths whose stats a proxy's record needs if their items come back
+    /// ([`proxied_path`]), with the files the pool opens there.
     looks: Vec<Followed>,
 }
 
@@ -224,9 +213,9 @@ pub(crate) struct ToAsk {
 type Followed = (String, Option<String>);
 
 impl ToAsk {
-    /// What [`scan`] of `p` asks, plus the stats of the files at stored paths `looks`
-    /// ([`to_look`]). Following a path reads no file.
-    pub(crate) fn of(p: &Project, pool: &MediaPool, looks: &BTreeSet<String>) -> ToAsk {
+    /// What [`scan`] of `p` asks, plus the stats of the files of `coming_back`'s items with a
+    /// proxy ([`Session::read_anew_looked`]). Following a path reads no file.
+    pub(crate) fn of(p: &Project, pool: &MediaPool, coming_back: &BTreeSet<ItemId>) -> ToAsk {
         let follow = |path: &str| (path.to_string(), pool.follow(path).ok());
         let mut files = Vec::new();
         for it in p.items.values() {
@@ -241,7 +230,8 @@ impl ToAsk {
             };
             files.push((follow(path), proxy));
         }
-        ToAsk { files, looks: looks.iter().map(|path| follow(path)).collect() }
+        let paths: BTreeSet<&str> = coming_back.iter().filter_map(|i| proxied_path(p, *i)).collect();
+        ToAsk { files, looks: paths.into_iter().map(follow).collect() }
     }
 }
 
@@ -285,12 +275,10 @@ pub(crate) fn probe(ask: &ToAsk, services: &dyn Services, in_flight: &InFlight, 
             exists(proxy)?;
         }
     }
-    // A path the scan found no file at is not looked at again; one it did not ask about (made-offline
-    // media, whose saved record an open keeps) is.
     let mut looks = Looks::new();
     for (path, file) in &ask.looks {
         let seen = match file {
-            Some(file) if probes.get(path) != Some(&false) => in_flight.look(file, stop, || {
+            Some(file) if probes.get(path) == Some(&true) => in_flight.look(file, stop, || {
                 let seen = look(file);
                 #[cfg(test)]
                 in_flight.run_after_look(file);
@@ -479,19 +467,9 @@ pub struct MediaCheck {
     pending: Option<Pending>,
     /// The file questions its workers are waiting on, shared by every check of the session.
     pub(crate) in_flight: Arc<InFlight>,
-    /// A project was opened with its files' stats left to the check ([`Then::saved_reads`]) and no
-    /// check has taken that work yet: the next one does ([`check`], [`refresh`]).
-    pub(crate) saved_reads: bool,
     /// The last background check could not finish (no worker thread, or it panicked): the
     /// missing list is not known to be complete until a scan fills it in ([`take_over_check`]).
     unchecked: bool,
-}
-
-impl MediaCheck {
-    /// Whether checks run on a worker thread ([`Self::background`], on a host with threads).
-    pub(crate) fn on_worker(&self) -> bool {
-        self.background && !cfg!(target_arch = "wasm32")
-    }
 }
 
 /// A check running on a worker thread.
@@ -540,11 +518,6 @@ struct Then {
     /// is applied counts as missing before it too (a view may have cached its slate before any
     /// check listed it, or while the check ran).
     imported: bool,
-    /// A project was opened with its files' stats left to the check: what it saved of each file
-    /// is kept as the last read of it where its path still reaches that file, its proxied files
-    /// are read anew where their stats say so, as an open on the spot does
-    /// ([`crate::commands::install_project`]), and the media pool reads the proxies it held meanwhile.
-    saved_reads: bool,
 }
 
 impl Then {
@@ -552,7 +525,6 @@ impl Then {
         self.opened |= other.opened;
         self.imported |= other.imported;
         self.was_missing.extend(other.was_missing);
-        self.saved_reads |= other.saved_reads;
     }
 }
 
@@ -593,10 +565,9 @@ impl Checked {
 
 /// Rescan and do `then`'s work, on the spot or ([`MediaCheck::background`]) on a worker thread.
 fn check(s: &mut Session, mut then: Then) -> Checked {
-    then.saved_reads |= std::mem::take(&mut s.media_check.saved_reads);
-    if !s.media_check.on_worker() {
+    if !s.media_check.background || cfg!(target_arch = "wasm32") {
         let list = refresh(s);
-        finish(s, &list, then, None);
+        finish(s, &list, then, Session::read_anew);
         return Checked::Done(list);
     }
     // A check still running for this document is replaced, but what it still had to do is not
@@ -611,7 +582,7 @@ fn check(s: &mut Session, mut then: Then) -> Checked {
 /// (and the user told) when no worker thread could be started.
 fn start(s: &mut Session, then: Then) -> bool {
     let stop = Arc::new(AtomicBool::new(false));
-    let ask = ToAsk::of(&s.project, &s.media, &to_look(s, &then, may_come_back(s, &then)));
+    let ask = ToAsk::of(&s.project, &s.media, &may_come_back(s, &then));
     let looked_from = ask.looks.iter().map(|(path, file)| (path.clone(), (file.clone(), latest_read(s, path)))).collect();
     let (services, in_flight, flag) = (s.services.clone(), s.media_check.in_flight.clone(), stop.clone());
     match std::thread::Builder::new().name("missing-media".into()).spawn(move || probe(&ask, &*services, &in_flight, &flag)) {
@@ -621,7 +592,6 @@ fn start(s: &mut Session, then: Then) -> bool {
         }
         // never on this thread instead: it may be the interface's, and the share may be slow
         Err(e) => {
-            s.media_check.saved_reads |= then.saved_reads;
             not_checked(s, &e.to_string());
             false
         }
@@ -651,33 +621,16 @@ fn may_come_back(s: &Session, then: &Then) -> BTreeSet<ItemId> {
     items
 }
 
-/// The stored paths whose stats `then`'s work needs once `back`'s items come back: their proxied
-/// files' ([`proxied_path`]), and after an open that left its stats to the check, every file
-/// media path with a saved record or a proxy ([`Then::saved_reads`]).
-fn to_look(s: &Session, then: &Then, back: impl IntoIterator<Item = ItemId>) -> BTreeSet<String> {
-    let p = &s.project;
-    let mut paths: BTreeSet<String> = back.into_iter().filter_map(|i| proxied_path(p, i)).map(str::to_string).collect();
-    if then.saved_reads {
-        paths.extend(p.items.values().filter_map(|it| {
-            let m = it.as_media()?;
-            let MediaRef::File { path } = &m.media else { return None };
-            (m.last_read.is_some() || proxied_path(p, it.id).is_some()).then(|| path.clone())
-        }));
-    }
-    paths
-}
-
 /// Of [`may_come_back`], the items `list` does not list missing or offline.
 fn coming_back(s: &Session, list: &[Missing], then: &Then) -> Vec<ItemId> {
     let gone: BTreeSet<ItemId> = list.iter().filter(|m| matches!(m.status, "missing" | "offline")).map(|m| ItemId(m.item)).collect();
     may_come_back(s, then).into_iter().filter(|i| !gone.contains(i)).collect()
 }
 
-/// The work a check leaves after [`remember`]ing its list, with the stats its worker took
-/// (`looks`; None: none, so they are taken here). Items that came back are worked out now, not
-/// when the check began: their sources (and cached slates) are dropped, and the view is refreshed
-/// ([`Session::bump_view`]) so no frame cached under the current revision shows the slate.
-fn finish(s: &mut Session, list: &[Missing], then: Then, looks: Option<&Looks>) {
+/// The work a check leaves after [`remember`]ing its list. Items that came back are worked out
+/// now, not when the check began: their sources (and cached slates) are dropped, and the view is
+/// refreshed ([`Session::bump_view`]) so no frame cached under the current revision shows the slate.
+fn finish(s: &mut Session, list: &[Missing], then: Then, read_anew: impl FnOnce(&mut Session, &[ItemId])) {
     if then.opened {
         say_missing(s, list);
     }
@@ -685,23 +638,8 @@ fn finish(s: &mut Session, list: &[Missing], then: Then, looks: Option<&Looks>) 
     for item in &back {
         s.media.remove(*item);
     }
-    let pool = s.media.clone();
-    let looked = |path: &str| match looks {
-        Some(looks) => looks.get(path).cloned().flatten(),
-        None => pool.follow(path).ok().and_then(|file| look(&file)),
-    };
-    let mut reread = back.clone();
-    if then.saved_reads {
-        reread = s.project.items.keys().copied().collect();
-        s.note_saved_reads_looked(&reread, &looked);
-    }
-    if !reread.is_empty() {
-        s.read_anew_looked(&reread, &looked);
-    }
-    if then.saved_reads {
-        s.media.release_proxies();
-    }
-    if !back.is_empty() || then.saved_reads {
+    if !back.is_empty() {
+        read_anew(s, &back);
         s.bump_view();
     }
 }
@@ -727,7 +665,6 @@ impl Session {
         let Some(Pending { worker, then, looked_from, .. }) = self.media_check.pending.take() else { return };
         // `Err` is a panic on the worker; `None` a stop, which a pending check never gets
         let Ok(Some(answers)) = worker.join() else {
-            self.media_check.saved_reads |= then.saved_reads;
             not_checked(self, "the worker thread stopped");
             return;
         };
@@ -738,9 +675,9 @@ impl Session {
                 true
             })
         });
-        // a stat the check's work needs that the worker did not take (it came to be needed after
-        // the check began: an item coming back with a proxy, a path an opened project gained)
-        unknown |= to_look(self, &then, coming_back(self, &list, &then)).iter().any(|path| !answers.looks.contains_key(path));
+        // an item coming back whose proxy needs a stat the worker did not take (it came to need
+        // one after the check began)
+        unknown |= coming_back(self, &list, &then).iter().any(|i| proxied_path(&self.project, *i).is_some_and(|path| !answers.looks.contains_key(path)));
         // A stat the worker took is applied only to what it was taken of. Where the pool now opens
         // another file at the path, it is of the wrong file: the check runs again. Where the path
         // has a newer read (the media watcher's, an import's, a link's), that read stands: the stat
@@ -759,7 +696,9 @@ impl Session {
             return;
         }
         remember(self, &list);
-        finish(self, &list, then, Some(&looks));
+        finish(self, &list, then, |s, back| {
+            s.read_anew_looked(back, |path| looks.get(path).cloned().flatten());
+        });
     }
 
     /// Whether a background missing-media check is still to be applied ([`Session::poll_media_check`]).

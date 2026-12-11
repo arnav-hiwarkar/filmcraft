@@ -380,18 +380,6 @@ impl Session {
     /// on a background check's worker), so nothing here touches the file system.
     pub(crate) fn read_anew_looked(&mut self, items: &[ItemId], looked: impl FnMut(&str) -> Option<Look>) {
         let due = due_reads(&self.project, items, looked);
-        // A read at the path since the stat's check began (an import's, a link's) of the file as
-        // the stat finds it is that file's read: the items take it, and no read anew writes a
-        // record with no identity over it.
-        let (known, due): (Vec<Due>, Vec<Due>) = due.into_iter().partition(|d| {
-            self.media_stamps
-                .get(&d.path)
-                .and_then(|seen| seen.read.as_ref())
-                .is_some_and(|read| read.file == d.stat.file && read.stamp == d.stat.stamp && read.identity.is_some())
-        });
-        if !known.is_empty() {
-            self.take_reads(|path| known.iter().any(|d| d.path == path));
-        }
         if due.is_empty() {
             return;
         }
@@ -499,25 +487,14 @@ impl Session {
     /// copies didn't keep their times isn't read whole there. A path the pool doesn't follow (one
     /// stored on another computer) is never looked at, so it keeps no read either.
     pub(crate) fn note_saved_reads(&mut self, items: &[ItemId]) {
-        let pool = self.media.clone();
-        self.note_saved_reads_looked(items, |path| pool.follow(path).ok().and_then(|file| look(&file)));
-    }
-
-    /// [`Self::note_saved_reads`] with the stat of the file at each stored path already taken
-    /// (`looked`, None: no file there; on a background check's worker), so nothing here touches
-    /// the file system. A path with a read since the open (the watcher's, an import's, a link's)
-    /// keeps that newer read.
-    pub(crate) fn note_saved_reads_looked(&mut self, items: &[ItemId], mut looked: impl FnMut(&str) -> Option<Look>) {
         let saved: Vec<ItemId> = items
             .iter()
             .copied()
             .filter(|&id| {
                 let Some(m) = self.project.item(id).and_then(|it| it.as_media()) else { return false };
                 let (MediaRef::File { path }, Some(read)) = (&m.media, &m.last_read) else { return false };
-                if self.media.follow(path).is_err() || self.media_stamps.get(path).is_some_and(|seen| seen.read.is_some()) {
-                    return false;
-                }
-                looked(path).is_none_or(|now| now.stat.file == read.file)
+                let Ok(file) = self.media.follow(path) else { return false };
+                stamp(&file).is_none() || crate::doc_path::spelled_out(&file) == read.file
             })
             .collect();
         self.note_reads(&saved);

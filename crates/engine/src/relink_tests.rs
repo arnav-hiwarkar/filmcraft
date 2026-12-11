@@ -1339,52 +1339,6 @@ fn polling_returns_while_returned_media_proxy_preflight_is_held() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The desktop opens a project with a proxied file on a share that is slow: `file.open` returns
-/// with no stat taken on its thread, the open's check takes it on its worker, and until it lands the
-/// original plays. Then the proxy of a file as saved plays, and a file written over since is read
-/// anew and plays itself.
-#[test]
-fn opening_takes_no_stat_on_the_calling_thread() {
-    for written_over in [false, true] {
-        let root = tmp_dir("relink-background-open");
-        let (a, proxy) = (root.join("a.mov"), root.join("proxy.mov"));
-        make_movie(&a, DemoScene::Aurora, W, H, 12);
-        make_movie(&proxy, DemoScene::CityNight, W / 2, H / 2, 12);
-        let (mut s, items, _) = session_with(&[&a]);
-        let item = items[0];
-        s.execute("media.attachProxies", json!({"item": item.0, "path": proxy.to_string_lossy()})).unwrap();
-        s.execute("media.toggleProxies", json!({"enabled": true})).unwrap();
-        let saved = root.join("p.fcproj").to_string_lossy().into_owned();
-        s.execute("file.saveAs", json!({"path": saved})).unwrap();
-        if written_over {
-            make_movie(&a, DemoScene::Aurora, W, H, 24);
-        }
-        // a proxy's pictures are its own size (its source's info is the original's)
-        let plays_proxy = |s: &Session| {
-            let frame = s.source(item).unwrap().video_frame(filmcraft_media::FrameRequest { time: filmcraft_time::Tick::ZERO, scale: 1.0 }).unwrap();
-            frame.width == W / 2
-        };
-        let reads_anew = |s: &Session| s.jobs.iter().filter(|j| j.label == "Checking proxies are up to date").count();
-        let before = reads_anew(&s);
-        s.media_check.background = true;
-        let (looks, looked) = hold_looks(&s);
-
-        crate::media_watch::LOOKED_HERE.with(|n| n.set(0));
-        s.execute("file.open", json!({"path": saved})).unwrap();
-        assert_eq!(crate::media_watch::LOOKED_HERE.with(std::cell::Cell::get), 0, "file.open took no stat on the calling thread");
-        assert!(s.media_check_running(), "the open's check runs on its worker");
-        assert!(!plays_proxy(&s), "until the stat lands the original plays");
-        wait_asked(&looked, 1);
-
-        looks.release();
-        settle(&mut s);
-        assert_eq!(crate::media_watch::LOOKED_HERE.with(std::cell::Cell::get), 0, "nor did applying the check");
-        assert_eq!(plays_proxy(&s), !written_over, "the proxy of the file as saved plays; a file written over plays itself");
-        assert_eq!(reads_anew(&s) > before, written_over, "only a file written over since is read anew");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
 #[test]
 fn items_sharing_a_path_get_one_answer() {
     let root = tmp_dir("relink-shared-path");
