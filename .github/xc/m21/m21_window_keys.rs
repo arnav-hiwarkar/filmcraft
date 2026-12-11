@@ -426,7 +426,14 @@ fn main() -> Result<()> {
             "sha": sha, "seed": seed, "reps": reps, "warmup_calls": 1, "profile": "release", "gpu": false, "key_scheme": scheme,
             "fixture": "M21 generated F1 shape", "width": WIDTH, "height": HEIGHT, "fps": FPS, "frames": LENGTH, "v2_cutaway_frames": CUTAWAY_FRAMES
         },
-        "labels": {"counts": "M", "checks": "M", "timing": "M", "affected_frames": "I", "moved": "I", "dirty_minimum": "I"},
+        "labels": {
+            "affected_frames": "I", "moved": "I", "dirty_minimum": "I",
+            "dependent_windows": "I", "unaffected_windows": "I",
+            "segments": "M", "rekeyed": "M", "rekeyed_frames": "M",
+            "dependent_kept_key": "M", "unaffected_changed_key": "M",
+            "regridded_windows": "M", "removed_windows": "M",
+            "median_ms": "M (whole sequence)", "ms_per_segment": "M (amortized)"
+        },
         "rows": rows
     });
     std::fs::write(output, serde_json::to_vec_pretty(&report)?)?;
