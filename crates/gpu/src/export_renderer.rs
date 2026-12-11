@@ -1,15 +1,14 @@
 //! Off-screen GPU export renderer: composite a frame with the same
-//! [`filmcraft_render::plan::plan_frame`] + [`GpuCompositor`] path the monitors use, then read
-//! the **linear float accumulator** back (not the sRGB display texture), so the result matches
-//! `filmcraft_render::render_sequence`'s premultiplied linear-light RGBA and the export pipeline's
-//! placement, overlays and video limiter see exactly what the CPU renderer would have produced.
+//! [`filmcraft_render::plan::plan_frame`] + [`GpuCompositor`] path the monitors use. Export can
+//! read back premultiplied linear-light RGBA for CPU placement, overlays and the video limiter,
+//! or read back opaque sRGB RGBA8 when the frame needs no further processing.
 //!
 //! Renderers share one off-screen wgpu device (no window), created by the first and kept for the
 //! process, so an export can run several (one per export worker; each has its own compositor and
 //! textures) without opening a device each. With no adapter (headless
 //! machine, unsupported GPU) [`ExportRenderer::new`] returns `None` and the export falls back to
-//! the CPU renderer; a `FramePlan::Image` plan (HDR / wide gamut / anything the plan sends to the
-//! CPU) is returned unchanged — it already is the CPU image.
+//! the CPU renderer. When the plan already contains a CPU image, the renderer uses that image
+//! directly for either output format.
 
 use crate::{GpuCompositor, PreparedPlan, prepare_with};
 use filmcraft_project::{ItemId, Project};
@@ -888,7 +887,7 @@ mod tests {
         let mut c = GpuCompositor::new(device, queue);
 
         // 1. All 65,536 raw f16 bit patterns in `accum` -> `resolve_export_rgba8`.
-        c.render_plan(&FramePlan::Layers { width: fw as usize, height: fh as usize, layers: Vec::new() }, None, true, false);
+        c.render_plan(&FramePlan::Layers { width: fw as usize, height: fh as usize, layers: Vec::new() }, None, true, false, crate::UploadPolicy::FrameLocal);
         let accum_tex = c.accum.as_ref().expect("accum allocated").0.clone();
         queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &accum_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -1085,6 +1084,201 @@ mod tests {
     fn f16_roundtrip() {
         for v in [0.0f32, 1.0, 0.5, 2.0, 1e-3, 65504.0, -1.0, -0.25] {
             assert!((f16_to_f32(f32_to_f16(v)) - v).abs() <= EPS * v.abs().max(1.0), "f16 {v}");
+        }
+    }
+
+    #[test]
+    fn export_uploads_do_not_enter_the_monitor_cache() {
+        let Some(mut r) = test_renderer() else { return };
+        let (p, seq, sources) = project(false);
+        let opts = RenderOptions::default();
+        let t = Tick::ZERO;
+
+        for tick in [t, filmcraft_time::FrameRate::FPS_24.tick_of(1)] {
+            let before = r.compositor.uploaded_bytes;
+            r.render(&p, seq, tick, opts, &sources).expect("float export");
+            assert!(r.compositor.uploaded_bytes > before, "float export uploaded a frame");
+            assert!(r.compositor.uploads.is_empty(), "float export populated the monitor cache");
+
+            let before = r.compositor.uploaded_bytes;
+            r.render_rgba8(&p, seq, tick, opts, &sources).expect("RGBA8 export");
+            assert!(r.compositor.uploaded_bytes > before, "RGBA8 export uploaded a frame");
+            assert!(r.compositor.uploads.is_empty(), "RGBA8 export populated the monitor cache");
+        }
+
+        let plan = plan_frame(&p, seq, t, opts, r.caps(), &sources);
+        r.compositor.composite(&plan);
+        assert!(!r.compositor.uploads.is_empty(), "the monitor populated its cache");
+        let before = r.compositor.uploaded_bytes;
+        r.compositor.composite(&plan);
+        assert_eq!(r.compositor.uploaded_bytes, before, "the monitor reused its cached upload");
+    }
+
+    /// Record which items' sources a plan asks for, so a test can tell a covered source was
+    /// never requested (and so never decoded).
+    struct RecordingSources<'a> {
+        map: &'a SourceMap,
+        asked: std::sync::Mutex<Vec<ItemId>>,
+    }
+
+    impl SourceProvider for RecordingSources<'_> {
+        fn source(&self, item: ItemId) -> Option<filmcraft_media::SharedSource> {
+            self.asked.lock().unwrap().push(item);
+            self.map.source(item)
+        }
+    }
+
+    impl RecordingSources<'_> {
+        fn take(&self) -> Vec<ItemId> {
+            std::mem::take(&mut *self.asked.lock().unwrap())
+        }
+    }
+
+    /// An opaque full-frame cutaway over moving footage (F1's covered span, at 320×180). On the
+    /// GPU export path the covered footage is never requested, and the frame's bytes equal the
+    /// same frame with the footage's track switched off. Past the cutaway the footage returns.
+    #[test]
+    fn covered_footage_is_not_requested_and_gpu_export_bytes_match() {
+        let Some(mut r) = test_renderer() else { return };
+        let rate = filmcraft_time::FrameRate::FPS_24;
+        let mut p = Project::new("x");
+        let mut m = SourceMap::default();
+        let seq = p.new_sequence("s", SequenceSettings { width: 320, height: 180, frame_rate: rate, ..Default::default() }, 2, 0, None);
+        let footage = media_item(
+            &mut p,
+            &mut m,
+            GeneratorSource::new(Generator::Demo(filmcraft_media::generators::DemoScene::Plasma), 320, 180, rate, Tick(2 * TICKS_PER_SECOND)),
+        );
+        let cutaway =
+            media_item(&mut p, &mut m, GeneratorSource::new(Generator::ColorMatte { color: [0.9, 0.4, 0.1, 1.0] }, 320, 180, rate, Tick(2 * TICKS_PER_SECOND)));
+        put(&mut p, seq, 0, footage, 0, 24);
+        put(&mut p, seq, 1, cutaway, 0, 12);
+        let mut without_footage = p.clone();
+        without_footage.sequence_mut(seq).unwrap().video_tracks[0].enabled = false;
+        let opts = RenderOptions::default();
+        let sources = RecordingSources { map: &m, asked: Default::default() };
+
+        for frame in [0, 5, 11, 12, 20] {
+            let t = rate.tick_of(frame);
+            let covered = frame < 12;
+            let gpu = r.render(&p, seq, t, opts, &sources).expect("GPU rendered the frame");
+            let asked = sources.take();
+            assert!(asked.contains(&footage) != covered, "frame {frame}: footage requested {asked:?}");
+            let (w, h, gpu8) = r.render_rgba8(&p, seq, t, opts, &sources).expect("GPU rendered the 8-bit frame");
+            assert!(sources.take().contains(&footage) != covered, "frame {frame}: 8-bit export requested the footage");
+            assert_eq!((w, h), (gpu.w, gpu.h));
+            let cpu = filmcraft_render::render_sequence(&p, seq, t, opts, &m);
+            assert_parity(&cpu, &gpu, &format!("covered span frame {frame}"));
+            if covered {
+                let reference = r.render(&without_footage, seq, t, opts, &m).expect("GPU rendered the reference frame");
+                assert_eq!(gpu.px, reference.px, "frame {frame}: covered frame differs from the frame without the footage");
+                let (_, _, reference8) = r.render_rgba8(&without_footage, seq, t, opts, &m).expect("GPU rendered the 8-bit reference");
+                assert_eq!(gpu8, reference8, "frame {frame}: covered 8-bit frame differs from the frame without the footage");
+            }
+        }
+    }
+
+    /// A still lower third with alpha: transparent above the bottom third, a horizontal alpha
+    /// ramp inside it. Straight sRGB RGBA8 (like a decoded ProRes 4444 frame) or premultiplied
+    /// linear float.
+    struct LowerThird {
+        info: filmcraft_media::MediaInfo,
+        frame: filmcraft_frame::VideoFrame,
+    }
+
+    impl filmcraft_media::MediaSource for LowerThird {
+        fn info(&self) -> &filmcraft_media::MediaInfo {
+            &self.info
+        }
+
+        fn video_frame(&self, _: filmcraft_media::FrameRequest) -> filmcraft_media::Result<Arc<filmcraft_frame::VideoFrame>> {
+            Ok(Arc::new(self.frame.clone()))
+        }
+
+        fn audio(&self, _: i64, _: usize, _: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+            Err(filmcraft_media::MediaError::NoStream("audio"))
+        }
+    }
+
+    fn lower_third(w: u32, h: u32, premultiplied_float: bool) -> filmcraft_frame::VideoFrame {
+        let (wu, hu) = (w as usize, h as usize);
+        let alpha = |x: usize, y: usize| if y * 3 < hu * 2 { 0.0 } else { 0.15 + 0.85 * x as f32 / (wu - 1) as f32 };
+        let colour = [0.95f32, 0.85, 0.2];
+        if premultiplied_float {
+            let px = (0..hu).flat_map(|y| (0..wu).flat_map(move |x| [colour[0], colour[1], colour[2], 1.0].map(|c| c * alpha(x, y)))).collect();
+            filmcraft_frame::VideoFrame::rgba_f32(w, h, px)
+        } else {
+            let px =
+                (0..hu).flat_map(|y| (0..wu).flat_map(move |x| [colour[0], colour[1], colour[2], alpha(x, y)].map(|c| (c * 255.0).round() as u8))).collect();
+            filmcraft_frame::VideoFrame::rgba8(w, h, px)
+        }
+    }
+
+    /// F5 at 320×180 (scaled down from 4K): the same moving footage with and without an alpha
+    /// lower third. Export uploads are frame-local, so a long-lived renderer that has exported
+    /// other frames before must return the same bytes as a fresh renderer exporting that one frame.
+    #[test]
+    fn alpha_lower_third_export_bytes_match_a_fresh_renderer() {
+        let Some(mut r) = test_renderer() else { return };
+        let rate = filmcraft_time::FrameRate::FPS_24;
+        let (w, h) = (320, 180);
+        for premultiplied_float in [false, true] {
+            let mut p = Project::new("x");
+            let mut m = SourceMap::default();
+            let seq = p.new_sequence("s", SequenceSettings { width: w, height: h, frame_rate: rate, ..Default::default() }, 2, 0, None);
+            let footage = media_item(
+                &mut p,
+                &mut m,
+                GeneratorSource::new(Generator::Demo(filmcraft_media::generators::DemoScene::OceanSunset), w, h, rate, Tick(2 * TICKS_PER_SECOND)),
+            );
+            let info = GeneratorSource::new(Generator::TransparentVideo, w, h, rate, Tick(2 * TICKS_PER_SECOND)).info().clone();
+            let overlay = LowerThird { info: info.clone(), frame: lower_third(w, h, premultiplied_float) };
+            let media = MediaClip {
+                media: MediaRef::File { path: "lower-third.mov".into() },
+                info,
+                interpret: Default::default(),
+                mark_in: None,
+                mark_out: None,
+                markers: vec![],
+                offline: false,
+                proxy: None,
+                proxy_made_from: None,
+                identity: None,
+                last_read: None,
+            };
+            let title = p.add_item("Lower third", Label::Iris, ItemKind::Media(Box::new(media)), None);
+            m.0.insert(title, Arc::new(overlay));
+            put(&mut p, seq, 0, footage, 0, 24);
+            put(&mut p, seq, 1, title, 0, 24);
+            let mut plain = p.clone();
+            plain.sequence_mut(seq).unwrap().video_tracks[1].enabled = false;
+            let opts = RenderOptions::default();
+
+            // Out of order and repeated, so a stale upload from an earlier frame would show.
+            for frame in [2, 9, 9, 16, 2] {
+                let t = rate.tick_of(frame);
+                let what = format!("float overlay {premultiplied_float}, frame {frame}");
+                let mut fresh = ExportRenderer::new().expect("a second renderer on the shared device");
+                let mut outputs = Vec::new();
+                for project in [&p, &plain] {
+                    let float = r.render(project, seq, t, opts, &m).expect("GPU rendered the frame");
+                    let (_, _, rgba8) = r.render_rgba8(project, seq, t, opts, &m).expect("GPU rendered the 8-bit frame");
+                    let reference = fresh.render(project, seq, t, opts, &m).expect("fresh renderer rendered the frame");
+                    let (_, _, reference8) = fresh.render_rgba8(project, seq, t, opts, &m).expect("fresh renderer rendered the 8-bit frame");
+                    assert_eq!(float.px, reference.px, "{what}: float bytes differ from a fresh renderer");
+                    assert_eq!(rgba8, reference8, "{what}: 8-bit bytes differ from a fresh renderer");
+                    let cpu = filmcraft_render::render_sequence(project, seq, t, opts, &m);
+                    assert_parity(&cpu, &float, &what);
+                    assert_alpha_parity(&cpu, &float, &what);
+                    outputs.push(rgba8);
+                }
+                // The transparent part of the overlay leaves the footage's bytes untouched; the
+                // lower third changes the bottom rows.
+                let row = w as usize * 4;
+                let top = row * (h as usize / 2);
+                assert_eq!(outputs[0][..top], outputs[1][..top], "{what}: transparent overlay changed the footage");
+                assert_ne!(outputs[0][row * (h as usize - 4)..], outputs[1][row * (h as usize - 4)..], "{what}: the lower third is missing");
+            }
         }
     }
 }
