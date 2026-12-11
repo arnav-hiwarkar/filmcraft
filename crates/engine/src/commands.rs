@@ -5631,11 +5631,19 @@ pub(crate) fn install_project(s: &mut Session, mut proj: filmcraft_project::Proj
     // made for the project before are no longer anything its history can bring back. What the
     // project saved of each file is the last read of it, which the watcher's first look compares
     // the file with; a file a proxy's record needs is read anew in a job, and the proxy is read
-    // only once that read proves it current.
+    // only once that read proves it current. Both need the files' stats: with checks on a worker
+    // (the desktop, where this is the interface's thread and a share may be slow) the check the
+    // open starts takes them (`relink::on_open`), and until then the media pool holds the proxies
+    // and plays the originals.
     s.forget_reads();
     let items: Vec<ItemId> = s.project.items.keys().copied().collect();
-    s.note_saved_reads(&items);
-    s.read_anew(&items);
+    s.media_check.saved_reads = s.media_check.on_worker();
+    if s.media_check.saved_reads {
+        s.media.hold_proxies(items.iter().copied().filter(|&i| crate::media_watch::proxied_path(&s.project, i).is_some()));
+    } else {
+        s.note_saved_reads(&items);
+        s.read_anew(&items);
+    }
     s.state = crate::Session::default().state;
     s.state.active_sequence = first;
     s.state.open_sequences = first.into_iter().collect();
