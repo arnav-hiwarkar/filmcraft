@@ -128,7 +128,7 @@ VALUES
 
 EXIT STATUS
   0 success · 1 a command failed, or export/render drew offline media without --allow-offline
-  · 2 usage error
+  (`run` names offline media on stderr and goes on) · 2 usage error
 ";
 
 /// Writes one diagnostic line to `w`, dropping any write error. `eprintln!` panics (exit 101) when stderr's
@@ -446,7 +446,16 @@ async fn cli_run(a: &Args) {
         let v: Value = serde_json::from_str(line).unwrap_or_else(|e| usage(format!("line {}: {e}", n + 1)));
         let id = v["id"].as_str().unwrap_or_else(|| usage(format!("line {}: missing \"id\"", n + 1)));
         match b.exec(id, v.get("params").cloned().unwrap_or(json!({}))).await {
-            Ok(r) => outln!("{}", json!({"line": n + 1, "id": id, "ok": true, "result": r})),
+            Ok(r) => {
+                outln!("{}", json!({"line": n + 1, "id": id, "ok": true, "result": r}));
+                // B67: say on stderr that an export drew placeholder frames; the line still succeeds
+                // and the script goes on, as before. Only exports: other results (AAF import, the
+                // queue listing) carry `offlineMedia` that this export did not draw.
+                let offline = if id == "file.exportMedia" { offline_media(&r) } else { Vec::new() };
+                if !offline.is_empty() {
+                    diag(format_args!("{}\n  (run line {}: {id})", offline_warning(&offline), n + 1));
+                }
+            }
             Err(e) => {
                 outln!("{}", json!({"line": n + 1, "id": id, "ok": false, "error": e}));
                 failed += 1;
