@@ -26,14 +26,17 @@ enum Sink {
     Adts { out: Out, header: AdtsHeader },
 }
 
+/// The muxer's and the file's errors, as the export reports them.
+fn io(e: impl ToString) -> ExportError {
+    ExportError::Io(e.to_string())
+}
+
 impl Sink {
     fn write(&mut self, units: Vec<Vec<u8>>) -> Result<()> {
-        let io = |e: std::io::Error| ExportError::Io(e.to_string());
         match self {
             Sink::Mp4 { mux, track, frame } => {
                 for au in units {
-                    mux.write_sample(*track, WriteSample { data: &au, duration: *frame, composition_offset: 0, is_sync: true })
-                        .map_err(|e| ExportError::Io(e.to_string()))?;
+                    mux.write_sample(*track, WriteSample { data: &au, duration: *frame, composition_offset: 0, is_sync: true }).map_err(io)?;
                 }
             }
             Sink::Adts { out, header } => {
@@ -48,7 +51,7 @@ impl Sink {
 
     fn finish(self, settings: &ExportSettings) -> Result<u64> {
         match self {
-            Sink::Mp4 { mux, .. } => mux.finish().map_err(|e| ExportError::Io(e.to_string()))?.finish(settings),
+            Sink::Mp4 { mux, .. } => mux.finish().map_err(io)?.finish(settings),
             Sink::Adts { out, .. } => out.finish(settings),
         }
     }
@@ -108,10 +111,12 @@ pub(crate) fn export(
     } else {
         let mut opts = WriterOptions::new(Brand::Mp4);
         opts.metadata = settings.metadata.udta();
-        let mut mux = Mp4Writer::new(Out::create(settings)?, opts).map_err(|e| ExportError::Io(e.to_string()))?;
+        let mut mux = Mp4Writer::new(Out::create(settings)?, opts).map_err(io)?;
         let mut track = TrackConfig::new(entry, a.sr);
         track.media_start = Some(i64::from(enc.priming()));
-        let track = mux.add_track(track).map_err(|e| ExportError::Io(e.to_string()))?;
+        // Each AAC frame decodes from the one before it: roll distance -1 (ISO/IEC 14496-12 §10.1).
+        track.roll_distance = Some(-1);
+        let track = mux.add_track(track).map_err(io)?;
         Sink::Mp4 { mux, track, frame: enc.frame_size() }
     };
     while let Some(planar) = a.pull(a.out.saturating_add(chunk), sources) {

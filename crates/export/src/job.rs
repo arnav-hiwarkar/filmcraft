@@ -513,6 +513,10 @@ impl Exporter {
             (Some(a), Some(enc)) => {
                 let mut c = TrackConfig::new(enc.sample_entry(), a.sr);
                 c.media_start = Some(enc.priming() as i64);
+                // Each AAC frame decodes from the one before it: roll distance -1 (ISO/IEC 14496-12 §10.1).
+                if matches!(c.entry.codec, filmcraft_isobmff::CodecConfig::Aac(_)) {
+                    c.roll_distance = Some(-1);
+                }
                 Some(mux.add_track(c).map_err(|e| ExportError::Io(e.to_string()))?)
             }
             (Some(a), None) => {
