@@ -49,6 +49,10 @@ jobs:
     with:
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       timeout-minutes: 120
+      # .github/xc probe sources are copied into a crate by their xc-* workflow (xc-m21.yml), so no module reaches them.
+      unreached-rs-allow: |
+        **/fixtures/**
+        .github/xc/**/*.rs
       # The shared selector includes declared readers and reverse dependencies.
       # AutoCraft train cars run the full gate against the tree headed for the trunk.
       select-tests: >-
