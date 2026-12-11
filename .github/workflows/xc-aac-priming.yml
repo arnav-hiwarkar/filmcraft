@@ -1,0 +1,116 @@
+# Fork-only cell M10 (exportcraft build, arnav-hiwarkar/filmcraft): does an AAC `roll` sample
+# group make AVFoundation start FilmCraft's whole and trimmed MP4/M4A exports on the same sample as ffmpeg?
+# Never goes upstream; ffmpeg is a CI oracle here, never shipped.
+name: xc M10 AAC priming
+
+# Runs only once the lead labels the PR `xc-m10-go`, after EffectCraft's M10 is positive (PHASE-2 gate).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - .github/workflows/xc-aac-priming.yml
+      - .github/xc/m10/**
+      - crates/export/src/job.rs
+      - crates/export/src/aac_out.rs
+      - crates/export/tests/it/aac_priming.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xc-m10-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  export:
+    name: export + ffmpeg oracle (Linux)
+    if: github.repository == 'arnav-hiwarkar/filmcraft' && contains(github.event.pull_request.labels.*.name, 'xc-m10-go')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends ffmpeg pkg-config libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev \
+            mesa-vulkan-drivers libasound2-dev libvulkan1
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: xc-m10
+      - name: Export twice
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          mkdir -p m10
+          cargo test -p filmcraft-export --test it --no-run
+          for i in 1 2; do
+            status=0
+            FILMCRAFT_M10_OUT="$PWD/m10/run$i" cargo test -p filmcraft-export --test it aac_priming -- --nocapture || status=$?
+            echo "run$i $status" >> m10/test-exit.txt
+          done
+      - name: Variants + ffmpeg oracle
+        run: |
+          { ffmpeg -hide_banner -version | head -1; uname -srm; rustc --version; } >> m10/linux-versions.txt
+          python3 .github/xc/m10/prepare.py m10
+          cat m10/linux-versions.txt
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: m10-linux
+          path: m10
+          retention-days: 14
+
+  avfoundation:
+    name: AVFoundation decode + verdict (macOS)
+    needs: export
+    # D37 Linux-only: the AVFoundation decode runs on the operator's Mac from the m10-linux artifact (D45/D49).
+    if: vars.XC_LINUX_ONLY != '1'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: m10-linux
+          path: m10
+      - name: Decode with AVFoundation
+        shell: bash
+        run: |
+          swiftc -O .github/xc/m10/avf_decode.swift -o avf_decode
+          shopt -s nullglob
+          for media in m10/run{1,2}/*/{roll,noroll}.{mp4,m4a}; do
+            prefix="${media%.*}"
+            ./avf_decode "$media" "$prefix" | tee "$prefix.avf-stats.json"
+          done
+      - name: Verdict
+        if: always()
+        env:
+          M10_SHA: ${{ github.event.pull_request.head.sha }}
+          M10_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          M10_MACOS="$(sw_vers -productVersion) $(sw_vers -buildVersion)"
+          export M10_MACOS
+          status=0
+          python3 .github/xc/m10/analyse.py m10 result || status=$?
+          if [ -f result/m10-result.md ]; then
+            cat result/m10-result.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: m10-result
+          path: |
+            result
+            m10/**/*.json
+            m10/linux-versions.txt
+            m10/test-exit.txt
+          retention-days: 30
