@@ -5,7 +5,8 @@ use super::format::{ColorSignal, DEFAULT_CRF, ExportSettings, Format, H264Pass};
 use super::registry::{AudioEncoder, EncodedPacket, EncoderFrame, PrepareAhead, VideoEncoder};
 use super::stats::{Stage, timed};
 use super::{BitrateMode, ExportError, FrameRate, H264Profile, Result, SampleEntry, SampleFormat};
-use std::sync::{Arc, Mutex, PoisonError};
+use craft_export_core::report::{EngineDecline, EngineSelection};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 #[path = "mjpeg.rs"]
 mod mjpeg;
@@ -368,6 +369,8 @@ struct H264Encoder {
     u16: Vec<u16>,
     v16: Vec<u16>,
     signal: ColorSignal,
+    /// The craft-encode engine the export resolved to, for the report.
+    selection: EngineSelection,
     /// 8-bit 4:2:0 planes the render threads converted ahead ([`VideoEncoder::prepare_ahead`]), by
     /// picture index.
     ready: Arc<Mutex<std::collections::HashMap<u64, Yuv420>>>,
@@ -471,6 +474,9 @@ impl VideoEncoder for H264Encoder {
     fn pass_stats(&self) -> Option<craft_video::h264::PassStats> {
         self.enc.pass_stats()
     }
+    fn selection(&self) -> Option<EngineSelection> {
+        Some(self.selection.clone())
+    }
     fn prepare_ahead(&self) -> Option<PrepareAhead> {
         // High 10 converts in `encode`: the planes prepared ahead are 8-bit
         if self.deep() {
@@ -500,12 +506,16 @@ pub(crate) fn h264_factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &
     cfg.slices = (h.div_ceil(16) as usize).div_ceil(4).max(1);
     let kbps = s.bitrate_kbps.max(100);
     let max = s.max_bitrate_kbps.filter(|m| *m >= kbps).unwrap_or_else(|| (u64::from(kbps) * 3 / 2).min(u64::from(u32::MAX)) as u32);
-    cfg.rate = match s.bitrate_mode {
-        BitrateMode::Cbr => craft_video::h264::RateControl::Cbr { kbps },
-        // the encoder clamps to 0..=51; a NaN from a hand-edited preset becomes the default
-        BitrateMode::Crf => craft_video::h264::RateControl::Crf(if s.crf.is_finite() { s.crf } else { DEFAULT_CRF }),
+    let mode;
+    (cfg.rate, mode) = match s.bitrate_mode {
+        BitrateMode::Cbr => (craft_video::h264::RateControl::Cbr { kbps }, craft_encode::RateMode::Cbr { kbps }),
+        BitrateMode::Crf => {
+            // the encoder clamps to 0..=51; a NaN from a hand-edited preset becomes the default
+            let crf = if s.crf.is_finite() { s.crf } else { DEFAULT_CRF };
+            (craft_video::h264::RateControl::Crf(crf), craft_encode::RateMode::Crf(crf))
+        }
         BitrateMode::Cqp => return Some(Err(ExportError::Unsupported("the software H.264 encoder does not support CQP: choose CBR, VBR or CRF".into()))),
-        _ => craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: max },
+        _ => (craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: max }, craft_encode::RateMode::Vbr { target_kbps: kbps, max_kbps: max }),
     };
     cfg.pass = match &s.h264_pass {
         H264Pass::Single => craft_video::h264::Pass::Single,
@@ -533,14 +543,48 @@ pub(crate) fn h264_factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &
             cfg.content_light = Some(cll);
         }
     }
+    let selection = match h264_selection(&cfg, mode) {
+        Ok(selection) => selection,
+        Err(e) => return Some(Err(e)),
+    };
     Some(
         craft_video::h264::Encoder::new_with_motion_search_starts(cfg, craft_video::h264::MotionSearchStarts::SeedAndNeighbour)
             .map(|enc| {
                 let (y, u, v, y16, u16, v16) = Default::default();
-                Box::new(H264Encoder { enc, w, h, rate, y, u, v, y16, u16, v16, signal: s.signal, ready: Default::default() }) as Box<dyn VideoEncoder>
+                Box::new(H264Encoder { enc, w, h, rate, y, u, v, y16, u16, v16, signal: s.signal, selection, ready: Default::default() })
+                    as Box<dyn VideoEncoder>
             })
             .map_err(|e| ExportError::Encode(e.to_string())),
     )
+}
+
+/// The software encoders craft-encode registers, in its order of preference.
+fn encode_registry() -> &'static craft_encode::Registry {
+    static REGISTRY: OnceLock<craft_encode::Registry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = craft_encode::Registry::new();
+        craft_encode::register_software(&mut registry);
+        registry
+    })
+}
+
+/// Resolves the export's H.264 request through craft-encode and records which engine took it and
+/// which declined. The encoder still opens with FilmCraft's own `cfg` (its identification SEI,
+/// motion-search starts, two-pass and High 10 paths), so the bytes are those of the direct call.
+fn h264_selection(cfg: &craft_video::h264::EncoderConfig, mode: craft_encode::RateMode) -> Result<EngineSelection> {
+    let mut request = craft_encode::EncodeRequest::new(craft_media::CodecId::H264, cfg.width, cfg.height, (cfg.fps_num, cfg.fps_den), mode);
+    request.bit_depth = cfg.bit_depth;
+    request.keyint = cfg.keyint;
+    // FilmCraft fixes the slice count, so the stream is the same on every machine.
+    request.intent = craft_encode::Intent::Pinned;
+    // The hardware encoders are FilmCraft's own (`crates/platform`) and run before this one.
+    request.hardware = craft_encode::HwPreference::Off;
+    let resolved = encode_registry().resolve(&request).map_err(|e| ExportError::Unsupported(e.to_string()))?;
+    if !matches!(resolved.params, craft_encode::EngineParams::H264(..)) {
+        return Err(ExportError::Encode(format!("{} is not the craft-video H.264 encoder", resolved.engine)));
+    }
+    let declines = resolved.declined.into_iter().map(|d| EngineDecline::new(d.engine.to_string(), d.reason)).collect();
+    Ok(EngineSelection::new(resolved.engine.to_string(), resolved.reason, declines))
 }
 
 #[cfg(test)]

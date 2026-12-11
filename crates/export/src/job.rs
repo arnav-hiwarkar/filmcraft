@@ -630,6 +630,7 @@ impl Exporter {
             render_fps: nframes as f64 / secs.max(1e-6),
             extra_files,
             encoder: Some(self.venc.hardware().unwrap_or("software").to_string()),
+            engine: self.venc.selection(),
             warnings: std::mem::take(&mut self.warnings),
         }))
     }

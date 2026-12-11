@@ -170,6 +170,10 @@ pub struct Report {
     /// "software" for FilmCraft's own. `None` for exports without one (audio, image sequences, GIF).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encoder: Option<String>,
+    /// The craft-encode engine the video encoder resolved to, why, and the engines that declined.
+    /// `None` for encoders that do not resolve through craft-encode yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<craft_export_core::report::EngineSelection>,
     /// What the user should know about how the export ran: hardware encoding asked for, but the
     /// software encoder ran instead (and why, when the hardware encoder said).
     #[serde(skip_serializing_if = "Vec::is_empty")]
