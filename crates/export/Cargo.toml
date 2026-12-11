@@ -11,9 +11,9 @@ workspace = true
 
 [dependencies]
 craft-audio = { workspace = true }
-craft-jpeg = { git = "https://github.com/storytold/craft-libs", rev = "f9bc79a98c309c908380f4b75015384ba6ccc324" }
+craft-jpeg = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "18e4dc6596b2053cc9b665de6c602562a8391618" }
 craft-exr = { workspace = true }
-craft-png = { git = "https://github.com/storytold/craft-libs", rev = "f9bc79a98c309c908380f4b75015384ba6ccc324" }
+craft-png = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "18e4dc6596b2053cc9b665de6c602562a8391618" }
 craft-tga = { workspace = true }
 craft-tiff = { workspace = true, features = ["plain-rgba16"] }
 craft-dpx = { workspace = true }
