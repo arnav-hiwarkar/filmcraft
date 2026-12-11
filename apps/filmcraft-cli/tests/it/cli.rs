@@ -27,6 +27,29 @@ fn help_and_usage_errors() {
     assert_eq!(cli(&["mcp", "--bridge", "0.0.0.0:9886"]).status.code(), Some(2));
 }
 
+#[test]
+fn run_help_describes_offline_warning_scope() {
+    let h = cli(&["run", "--help"]);
+    assert!(h.status.success());
+    let help = String::from_utf8_lossy(&h.stdout);
+    let (run_offline_media, _) = help.split_once("RUN OFFLINE MEDIA\n").unwrap().1.split_once("\nEXIT STATUS").unwrap();
+    for detail in [
+        "only for completed file.exportMedia results",
+        "Bridge scripts must pass \"wait\": true",
+        "With \"wait\": false, no offline-media warning",
+        "exits 0 if it otherwise succeeds",
+        "does not cover Quick Export (export.quick)",
+        "export.queue.add",
+        "export.queue.start",
+        "export.queue.retry",
+        "queue polling",
+        "file.exportFrame",
+        "file.exportAaf with mixdownVideo",
+    ] {
+        assert!(run_offline_media.contains(detail), "missing {detail:?} in run help");
+    }
+}
+
 /// `mcp`'s window options: `--when-closed` takes one of the three choices and only means something
 /// for a session that may use the window; `mcp --bridge` still works for one release and says it
 /// is going away.
@@ -613,7 +636,10 @@ fn export_with_missing_media_fails_unless_allowed() {
         let lines: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).expect("JSONL")).collect();
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines.iter().all(|l| l["ok"] == true), "{lines:?}");
-        assert_eq!(lines[1]["id"], "file.newBin", "the next line still runs: {lines:?}");
+        assert_eq!(lines[0]["line"], 1, "{lines:?}");
+        assert_eq!(lines[0]["id"], "file.exportMedia", "{lines:?}");
+        assert_eq!(lines[1]["line"], 2, "{lines:?}");
+        assert_eq!(lines[1]["id"], "file.newBin", "{lines:?}");
         (lines[0]["result"]["offlineMedia"].clone(), err)
     };
     let (offline, err) = run(&f("run-on.png"));
@@ -636,7 +662,8 @@ fn export_with_missing_media_fails_unless_allowed() {
 
     let (offline, err) = run(&f("run-off.png"));
     assert_eq!(offline[0]["status"], "missing", "{offline}");
-    assert!(err.contains("still.png") && err.contains("missing") && err.contains("line 1"), "{err}");
+    assert!(err.contains("still.png") && err.contains("missing"), "{err}");
+    assert!(err.lines().any(|line| line == "  (run line 1: file.exportMedia)"), "{err}");
     assert_eq!(err.matches("placeholder frames").count(), 1, "one warning per result: {err}");
 
     let allowed = export(&f("allowed.png"), &["--allow-offline"]);

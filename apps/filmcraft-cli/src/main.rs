@@ -71,8 +71,8 @@ SUBCOMMANDS
   exec <id> [key=value ...]     run one command; prints its result as JSON
   exec <id> '<json params>'     same, params as one JSON object
   run <script.jsonl | ->        run commands, one {\"id\",\"params\"} per line (# comments ok), in
-                                order: file.exportMedia waits for its file before the next line
-                                (and before exit) unless its params say \"wait\": false
+                                order. Headless file.exportMedia waits before the next line
+                                unless its params say \"wait\": false
   commands [filter] [--json]    list commands (id, label, shortcut, params)
   describe <id>                 one command as JSON (menu, shortcut, params, enabled now)
   inspect [project|sequence]    project tree or active sequence as JSON (default: both)
@@ -126,9 +126,19 @@ VALUES
   `exec timeline.razor seconds=3.5`, `exec file.newBin name=Selects`.
   Times: 254016000000 ticks per second; most commands also take seconds=, frame= or timecode=.
 
+RUN OFFLINE MEDIA
+  `run` warns on stderr only for completed file.exportMedia results that drew placeholder frames.
+  Bridge scripts must pass \"wait\": true to receive the completed result.
+  With \"wait\": false, no offline-media warning is printed.
+  The script continues after a warning and exits 0 if it otherwise succeeds.
+
+  The warning does not cover Quick Export (export.quick), queued exports (export.queue.add,
+  export.queue.start, export.queue.retry, or queue polling), file.exportFrame, or
+  file.exportAaf with mixdownVideo.
+
 EXIT STATUS
   0 success · 1 a command failed, or export/render drew offline media without --allow-offline
-  (`run` names offline media on stderr and goes on) · 2 usage error
+  · 2 usage error
 ";
 
 /// Writes one diagnostic line to `w`, dropping any write error. `eprintln!` panics (exit 101) when stderr's
