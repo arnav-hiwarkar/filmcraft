@@ -449,8 +449,9 @@ async fn cli_run(a: &Args) {
             Ok(r) => {
                 outln!("{}", json!({"line": n + 1, "id": id, "ok": true, "result": r}));
                 // B67: say on stderr that an export drew placeholder frames; the line still succeeds
-                // and the script goes on, as before.
-                let offline = offline_media(&r);
+                // and the script goes on, as before. Only exports: other results (AAF import, the
+                // queue listing) carry `offlineMedia` that this export did not draw.
+                let offline = if id == "file.exportMedia" { offline_media(&r) } else { Vec::new() };
                 if !offline.is_empty() {
                     diag(format_args!("{}\n  (run line {}: {id})", offline_warning(&offline), n + 1));
                 }
