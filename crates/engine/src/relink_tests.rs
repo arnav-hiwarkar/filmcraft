@@ -1341,8 +1341,8 @@ fn polling_returns_while_returned_media_proxy_preflight_is_held() {
 
 /// The desktop opens a project with a proxied file on a share that is slow: `file.open` returns
 /// with no stat taken on its thread, the open's check takes it on its worker, and until it lands the
-/// proxy proves nothing, so the original plays. Then the proxy of a file as saved proves itself
-/// current, and that of a file written over since is read anew.
+/// original plays. Then the proxy of a file as saved plays, and a file written over since is read
+/// anew and plays itself.
 #[test]
 fn opening_takes_no_stat_on_the_calling_thread() {
     for written_over in [false, true] {
@@ -1353,12 +1353,16 @@ fn opening_takes_no_stat_on_the_calling_thread() {
         let (mut s, items, _) = session_with(&[&a]);
         let item = items[0];
         s.execute("media.attachProxies", json!({"item": item.0, "path": proxy.to_string_lossy()})).unwrap();
+        s.execute("media.toggleProxies", json!({"enabled": true})).unwrap();
         let saved = root.join("p.fcproj").to_string_lossy().into_owned();
         s.execute("file.saveAs", json!({"path": saved})).unwrap();
         if written_over {
             make_movie(&a, DemoScene::Aurora, W, H, 24);
         }
-        let stale = |s: &Session| s.project.item(item).unwrap().as_media().unwrap().proxy_is_stale();
+        let plays_proxy = |s: &Session| {
+            let src = s.media.source_for(&s.project, item, &*s.services).unwrap();
+            src.info().video.as_ref().unwrap().width == W / 2
+        };
         let reads_anew = |s: &Session| s.jobs.iter().filter(|j| j.label == "Checking proxies are up to date").count();
         let before = reads_anew(&s);
         s.media_check.background = true;
@@ -1368,13 +1372,13 @@ fn opening_takes_no_stat_on_the_calling_thread() {
         s.execute("file.open", json!({"path": saved})).unwrap();
         assert_eq!(crate::media_watch::LOOKED_HERE.with(std::cell::Cell::get), 0, "file.open took no stat on the calling thread");
         assert!(s.media_check_running(), "the open's check runs on its worker");
-        assert!(stale(&s), "until the stat lands the proxy proves nothing");
+        assert!(!plays_proxy(&s), "until the stat lands the original plays");
         wait_asked(&looked, 1);
 
         looks.release();
         settle(&mut s);
         assert_eq!(crate::media_watch::LOOKED_HERE.with(std::cell::Cell::get), 0, "nor did applying the check");
-        assert_eq!(stale(&s), written_over, "the proxy of the file as saved is current again");
+        assert_eq!(plays_proxy(&s), !written_over, "the proxy of the file as saved plays; a file written over plays itself");
         assert_eq!(reads_anew(&s) > before, written_over, "only a file written over since is read anew");
         let _ = std::fs::remove_dir_all(&root);
     }

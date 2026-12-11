@@ -30,7 +30,7 @@
 //! - Paths that came from a document (the project file, a template, an interchange file) are
 //!   opened through [`crate::doc_path`] ([`MediaPool::follow`]); a refused one renders as missing.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -234,6 +234,9 @@ pub struct MediaPool {
     proxies: RwLock<HashMap<ItemId, (String, SharedSource, String)>>,
     offline: Arc<RwLock<HashMap<ItemId, Option<OfflineStatus>>>>,
     use_proxies: AtomicBool,
+    /// Items whose proxies are not read until the records of their originals are compared with
+    /// the files ([`Self::hold_proxies`]).
+    held: RwLock<HashSet<ItemId>>,
     /// Per item: video frames that failed in a row in the monitors (see [`Self::monitor_source`]).
     failures: Arc<Mutex<HashMap<ItemId, u32>>>,
     /// Openers tried before the built-in ones (MP4/MOV + codecs register here).
@@ -252,6 +255,7 @@ impl Default for MediaPool {
             proxies: RwLock::new(HashMap::new()),
             offline: Arc::new(RwLock::new(HashMap::new())),
             use_proxies: AtomicBool::new(false),
+            held: RwLock::default(),
             failures: Arc::default(),
             openers: RwLock::new(filmcraft_codecs::openers()),
             stored: RwLock::default(),
@@ -394,7 +398,7 @@ impl MediaPool {
         owner.hash(&mut h);
         self.sources.read().unwrap_or_else(PoisonError::into_inner).generation(owner).hash(&mut h);
         self.content_hash(p, owner, m).hash(&mut h);
-        proxy_in_use(m, self.use_proxies()).hash(&mut h);
+        self.proxy_of(owner, m, self.use_proxies()).hash(&mut h);
         Some(h.finish())
     }
 
@@ -625,6 +629,23 @@ impl MediaPool {
         self.use_proxies.store(on, Ordering::Relaxed);
     }
 
+    /// Read no proxy of `items` until [`Self::release_proxies`]: their records, saved with a
+    /// project just opened, are not yet compared with the files' stats (`relink::on_open`), so the
+    /// originals play.
+    pub(crate) fn hold_proxies(&self, items: impl IntoIterator<Item = ItemId>) {
+        self.held.write().unwrap_or_else(PoisonError::into_inner).extend(items);
+    }
+
+    /// Read the proxies [`Self::hold_proxies`] held where their records prove them current.
+    pub(crate) fn release_proxies(&self) {
+        self.held.write().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    /// The proxy `item` (clip `m`) is read from ([`proxy_in_use`]), unless it is held.
+    fn proxy_of<'a>(&self, item: ItemId, m: &'a MediaClip, on: bool) -> Option<&'a str> {
+        proxy_in_use(m, on).filter(|_| !self.held.read().unwrap_or_else(PoisonError::into_inner).contains(&item))
+    }
+
     /// `src` (item `item`) as the monitors show it: once [`DAMAGED_AFTER`] of its video frames in a
     /// row fail to decode or read (a damaged file), its failing frames show the unreadable slate
     /// instead of nothing, until a frame decodes again (#626, follow-up to #762). Only for preview:
@@ -695,7 +716,7 @@ impl MediaPool {
     /// original audio used when a proxy has fewer streams. This is for stable resume identities.
     pub fn audio_source_path(&self, p: &Project, item: ItemId, services: &dyn Services) -> Option<String> {
         let (root, media, _) = p.resolve_media(item)?;
-        if let Some(path) = proxy_in_use(media, self.use_proxies())
+        if let Some(path) = self.proxy_of(root, media, self.use_proxies())
             && self.proxy_source(root, path, media, services).is_some()
             && let Some((_, _, audio_path)) = self.proxies.read().unwrap_or_else(PoisonError::into_inner).get(&root)
         {
@@ -749,7 +770,7 @@ impl MediaPool {
     fn resolve(&self, p: &Project, item: ItemId, services: &dyn Services, proxies: bool) -> Option<SharedSource> {
         let (item, m, _) = p.resolve_media(item)?;
         let it = p.item(item)?;
-        if let Some(path) = proxy_in_use(m, proxies)
+        if let Some(path) = self.proxy_of(item, m, proxies)
             && let Some(s) = self.proxy_source(item, path, m, services)
         {
             return Some(s);

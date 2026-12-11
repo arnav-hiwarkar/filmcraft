@@ -5633,13 +5633,14 @@ pub(crate) fn install_project(s: &mut Session, mut proj: filmcraft_project::Proj
     // the file with; a file a proxy's record needs is read anew in a job, and the proxy is read
     // only once that read proves it current. Both need the files' stats: with checks on a worker
     // (the desktop, where this is the interface's thread and a share may be slow) the check the
-    // open starts takes them (`relink::on_open`), and until then no proxy proves itself current.
+    // open starts takes them (`relink::on_open`), and until then the media pool holds the proxies
+    // and plays the originals.
     s.forget_reads();
     let items: Vec<ItemId> = s.project.items.keys().copied().collect();
-    if s.media_check.on_worker() {
-        s.media_check.unproven = Some(s.unprove_proxies(&items));
+    s.media_check.saved_reads = s.media_check.on_worker();
+    if s.media_check.saved_reads {
+        s.media.hold_proxies(items.iter().copied().filter(|&i| crate::media_watch::proxied_path(&s.project, i).is_some()));
     } else {
-        s.media_check.unproven = None;
         s.note_saved_reads(&items);
         s.read_anew(&items);
     }

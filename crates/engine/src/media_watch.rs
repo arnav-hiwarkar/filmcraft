@@ -96,15 +96,6 @@ pub(crate) struct Due {
     stat: FileRecord,
 }
 
-/// An item whose proxy proves nothing until its file's stat is taken
-/// ([`Session::unprove_proxies`]): the record it saved, and the one it holds meanwhile.
-#[derive(Debug)]
-pub(crate) struct Unproven {
-    item: ItemId,
-    saved: Option<FileRecord>,
-    held: FileRecord,
-}
-
 /// A job reading anew the files of a project opened, or of files that came back after they were
 /// missing ([`Session::read_anew`]), and its reads once it finishes ([`Session::poll_reads`]).
 pub(crate) struct PendingReads {
@@ -389,6 +380,18 @@ impl Session {
     /// on a background check's worker), so nothing here touches the file system.
     pub(crate) fn read_anew_looked(&mut self, items: &[ItemId], looked: impl FnMut(&str) -> Option<Look>) {
         let due = due_reads(&self.project, items, looked);
+        // A read at the path since the stat's check began (an import's, a link's) of the file as
+        // the stat finds it is that file's read: the items take it, and no read anew writes a
+        // record with no identity over it.
+        let (known, due): (Vec<Due>, Vec<Due>) = due.into_iter().partition(|d| {
+            self.media_stamps
+                .get(&d.path)
+                .and_then(|seen| seen.read.as_ref())
+                .is_some_and(|read| read.file == d.stat.file && read.stamp == d.stat.stamp && read.identity.is_some())
+        });
+        if !known.is_empty() {
+            self.take_reads(|path| known.iter().any(|d| d.path == path));
+        }
         if due.is_empty() {
             return;
         }
@@ -518,39 +521,6 @@ impl Session {
             })
             .collect();
         self.note_reads(&saved);
-    }
-
-    /// Until the stats of their files are taken, no proxy of `items` ([`proxied_path`]) proves
-    /// itself current: each item whose record proves its proxy records the same file and stamp
-    /// with no identity ([`FileRecord::describes`]), so its original plays, as it does on an open
-    /// that takes the stats on the spot while a changed file is read anew. Reads no file. Returns
-    /// what [`Self::prove_saved`] gives back.
-    pub(crate) fn unprove_proxies(&mut self, items: &[ItemId]) -> Vec<Unproven> {
-        let p = Arc::make_mut(&mut self.project);
-        let mut held = Vec::new();
-        for &item in items {
-            if proxied_path(p, item).is_none() {
-                continue;
-            }
-            let Some(m) = p.item_mut(item).and_then(|it| it.as_media_mut()) else { continue };
-            let Some(now) = m.original().filter(|now| now.identity.is_some()).map(|now| FileRecord { identity: None, ..now.into_owned() }) else { continue };
-            held.push(Unproven { item, saved: std::mem::replace(&mut m.last_read, Some(now.clone())), held: now });
-            self.media.drop_sources(item, OfflineChange::Keep);
-        }
-        held
-    }
-
-    /// Give each item [`Self::unprove_proxies`] held back its record, where it still records what
-    /// it held: a read made since is newer and stays.
-    pub(crate) fn prove_saved(&mut self, held: Vec<Unproven>) {
-        let p = Arc::make_mut(&mut self.project);
-        for Unproven { item, saved, held } in held {
-            let Some(m) = p.item_mut(item).and_then(|it| it.as_media_mut()) else { continue };
-            if m.last_read.as_ref() == Some(&held) {
-                m.last_read = saved;
-                self.media.drop_sources(item, OfflineChange::Keep);
-            }
-        }
     }
 
     /// Keep each of `reads`, a read of the file a path names, as the latest read at that path. An

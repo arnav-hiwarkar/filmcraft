@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 
 use crate::commands::{CommandSpec, always, bad, bool_p, str_p, u64_p};
 use crate::media_pool::OfflineChange;
-use crate::media_watch::{Look, Unproven, look, proxied_path};
+use crate::media_watch::{Look, look, proxied_path};
 use crate::{EngineError, MediaPool, Result, Services, Session};
 
 /// Bytes hashed at each end of the file.
@@ -171,11 +171,22 @@ pub(crate) fn scan_items<'a>(items: impl IntoIterator<Item = &'a filmcraft_proje
 /// no later poll puts its older answers back.
 pub fn refresh(s: &mut Session) -> Vec<Missing> {
     let pending = s.media_check.pending.take();
-    let then = pending.and_then(|p| p.retire(s.document_epoch));
-    let list = scan(&s.project, &s.media, &*s.services);
+    let mut then = pending.and_then(|p| p.retire(s.document_epoch));
+    if std::mem::take(&mut s.media_check.saved_reads) {
+        then.get_or_insert_with(Then::default).saved_reads = true;
+    }
+    let (pool, services) = (s.media.clone(), s.services.clone());
+    let mut asked: HashMap<String, bool> = HashMap::new();
+    let mut exists = |path: &str| *asked.entry(path.to_string()).or_insert_with(|| file_exists(&pool, &*services, path));
+    let mut list = scan_items(s.project.items.values(), &mut exists);
     remember(s, &list);
     if let Some(then) = then {
+        let saved_reads = then.saved_reads;
         finish(s, &list, then, None);
+        // a proxy is listed out of date by the records the open's reads gave
+        if saved_reads {
+            list = scan_items(s.project.items.values(), &mut exists);
+        }
     }
     list
 }
@@ -468,10 +479,9 @@ pub struct MediaCheck {
     pending: Option<Pending>,
     /// The file questions its workers are waiting on, shared by every check of the session.
     pub(crate) in_flight: Arc<InFlight>,
-    /// What a project opened with its files' stats left to the check that the open starts saved of
-    /// its proxied files ([`Session::unprove_proxies`]); taken by [`on_open`]. None: the open took
-    /// the stats itself.
-    pub(crate) unproven: Option<Vec<Unproven>>,
+    /// A project was opened with its files' stats left to the check ([`Then::saved_reads`]) and no
+    /// check has taken that work yet: the next one does ([`check`], [`refresh`]).
+    pub(crate) saved_reads: bool,
     /// The last background check could not finish (no worker thread, or it panicked): the
     /// missing list is not known to be complete until a scan fills it in ([`take_over_check`]).
     unchecked: bool,
@@ -531,10 +541,10 @@ struct Then {
     /// check listed it, or while the check ran).
     imported: bool,
     /// A project was opened with its files' stats left to the check: what it saved of each file
-    /// is kept as the last read of it where its path still reaches that file, and its proxied
-    /// files, whose records are given back ([`Session::prove_saved`]), are read anew where their
-    /// stats say so, as an open on the spot does ([`crate::commands::install_project`]).
-    saved: Option<Vec<Unproven>>,
+    /// is kept as the last read of it where its path still reaches that file, its proxied files
+    /// are read anew where their stats say so, as an open on the spot does
+    /// ([`crate::commands::install_project`]), and the media pool reads the proxies it held meanwhile.
+    saved_reads: bool,
 }
 
 impl Then {
@@ -542,7 +552,7 @@ impl Then {
         self.opened |= other.opened;
         self.imported |= other.imported;
         self.was_missing.extend(other.was_missing);
-        self.saved = self.saved.take().or(other.saved);
+        self.saved_reads |= other.saved_reads;
     }
 }
 
@@ -583,6 +593,7 @@ impl Checked {
 
 /// Rescan and do `then`'s work, on the spot or ([`MediaCheck::background`]) on a worker thread.
 fn check(s: &mut Session, mut then: Then) -> Checked {
+    then.saved_reads |= std::mem::take(&mut s.media_check.saved_reads);
     if !s.media_check.on_worker() {
         let list = refresh(s);
         finish(s, &list, then, None);
@@ -610,6 +621,7 @@ fn start(s: &mut Session, then: Then) -> bool {
         }
         // never on this thread instead: it may be the interface's, and the share may be slow
         Err(e) => {
+            s.media_check.saved_reads |= then.saved_reads;
             not_checked(s, &e.to_string());
             false
         }
@@ -641,11 +653,11 @@ fn may_come_back(s: &Session, then: &Then) -> BTreeSet<ItemId> {
 
 /// The stored paths whose stats `then`'s work needs once `back`'s items come back: their proxied
 /// files' ([`proxied_path`]), and after an open that left its stats to the check, every file
-/// media path with a saved record or a proxy ([`Then::saved`]).
+/// media path with a saved record or a proxy ([`Then::saved_reads`]).
 fn to_look(s: &Session, then: &Then, back: impl IntoIterator<Item = ItemId>) -> BTreeSet<String> {
     let p = &s.project;
     let mut paths: BTreeSet<String> = back.into_iter().filter_map(|i| proxied_path(p, i)).map(str::to_string).collect();
-    if then.saved.is_some() {
+    if then.saved_reads {
         paths.extend(p.items.values().filter_map(|it| {
             let m = it.as_media()?;
             let MediaRef::File { path } = &m.media else { return None };
@@ -679,16 +691,17 @@ fn finish(s: &mut Session, list: &[Missing], then: Then, looks: Option<&Looks>) 
         None => pool.follow(path).ok().and_then(|file| look(&file)),
     };
     let mut reread = back.clone();
-    let opened = then.saved.is_some();
-    if let Some(saved) = then.saved {
-        s.prove_saved(saved);
+    if then.saved_reads {
         reread = s.project.items.keys().copied().collect();
         s.note_saved_reads_looked(&reread, &looked);
     }
     if !reread.is_empty() {
         s.read_anew_looked(&reread, &looked);
     }
-    if !back.is_empty() || opened {
+    if then.saved_reads {
+        s.media.release_proxies();
+    }
+    if !back.is_empty() || then.saved_reads {
         s.bump_view();
     }
 }
@@ -714,6 +727,7 @@ impl Session {
         let Some(Pending { worker, then, looked_from, .. }) = self.media_check.pending.take() else { return };
         // `Err` is a panic on the worker; `None` a stop, which a pending check never gets
         let Ok(Some(answers)) = worker.join() else {
+            self.media_check.saved_reads |= then.saved_reads;
             not_checked(self, "the worker thread stopped");
             return;
         };
@@ -1524,8 +1538,7 @@ fn offline_all(s: &mut Session, _: &Value) -> Result<Value> {
 /// After a project opens: find missing files and ask for them. [`Checked::missing_media`] is the
 /// result's `missingMedia`.
 pub(crate) fn on_open(s: &mut Session) -> Checked {
-    let saved = s.media_check.unproven.take();
-    check(s, Then { opened: true, saved, ..Then::default() })
+    check(s, Then { opened: true, ..Then::default() })
 }
 
 /// Tell the user about the missing media of a project just opened, and ask for it.
