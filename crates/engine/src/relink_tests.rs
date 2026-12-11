@@ -1314,18 +1314,26 @@ fn import(s: &mut Session, root: &std::path::Path, name: &str) {
     s.execute("file.import", json!({"paths": [file.to_string_lossy()]})).unwrap();
 }
 
-/// A file coming back whose item has a proxy made from it is read anew from a stat the worker took:
-/// applying the check takes no stat on the thread that polls it (the interface's).
+/// The desktop can poll while the worker is held at the returned file's proxy preflight.
 #[test]
-fn media_coming_back_with_a_proxy_is_looked_at_on_the_worker() {
+fn polling_returns_while_returned_media_proxy_preflight_is_held() {
     let root = tmp_dir("relink-background-proxy-back");
     let mut s = background_session();
     let (item, _) = proxy_back(&mut s, &root);
-    // an unrelated import checks the project again
+    let (preflight, looked) = hold_looks(&s);
     import(&mut s, &root, "c.mov");
+    wait_asked(&looked, 1);
+
     crate::media_watch::LOOKED_HERE.with(|n| n.set(0));
+    let revision = s.revision;
+    s.poll_media_check();
+    assert!(s.media_check_running(), "poll returned while the preflight was held");
+    assert!(s.offline.missing.contains(&item), "the check has yet to land");
+
+    preflight.release();
     settle(&mut s);
     assert!(!s.offline.missing.contains(&item), "a.mov came back");
+    assert!(s.revision > revision, "the returned media invalidated cached frames");
     assert_eq!(crate::media_watch::LOOKED_HERE.with(std::cell::Cell::get), 0, "no stat was taken on the polling thread");
     assert!(s.jobs.iter().any(|j| j.label == "Checking proxies are up to date"), "the file is read anew for its proxy");
     let _ = std::fs::remove_dir_all(&root);

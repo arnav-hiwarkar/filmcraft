@@ -175,7 +175,7 @@ pub fn refresh(s: &mut Session) -> Vec<Missing> {
     let list = scan(&s.project, &s.media, &*s.services);
     remember(s, &list);
     if let Some(then) = then {
-        finish(s, &list, then, None);
+        finish(s, &list, then, Session::read_anew);
     }
     list
 }
@@ -567,7 +567,7 @@ impl Checked {
 fn check(s: &mut Session, mut then: Then) -> Checked {
     if !s.media_check.background || cfg!(target_arch = "wasm32") {
         let list = refresh(s);
-        finish(s, &list, then, None);
+        finish(s, &list, then, Session::read_anew);
         return Checked::Done(list);
     }
     // A check still running for this document is replaced, but what it still had to do is not
@@ -630,9 +630,7 @@ fn coming_back(s: &Session, list: &[Missing], then: &Then) -> Vec<ItemId> {
 /// The work a check leaves after [`remember`]ing its list. Items that came back are worked out
 /// now, not when the check began: their sources (and cached slates) are dropped, and the view is
 /// refreshed ([`Session::bump_view`]) so no frame cached under the current revision shows the slate.
-/// A proxy's record is read anew from the stats a worker took (`looks`), or, with none, from stats
-/// taken here.
-fn finish(s: &mut Session, list: &[Missing], then: Then, looks: Option<&Looks>) {
+fn finish(s: &mut Session, list: &[Missing], then: Then, read_anew: impl FnOnce(&mut Session, &[ItemId])) {
     if then.opened {
         say_missing(s, list);
     }
@@ -641,11 +639,7 @@ fn finish(s: &mut Session, list: &[Missing], then: Then, looks: Option<&Looks>) 
         s.media.remove(*item);
     }
     if !back.is_empty() {
-        // the pool opens each anew, so the file as it is now is what the item reads
-        match looks {
-            Some(looks) => s.read_anew_looked(&back, |path| looks.get(path).cloned().flatten()),
-            None => s.read_anew(&back),
-        }
+        read_anew(s, &back);
         s.bump_view();
     }
 }
@@ -702,7 +696,9 @@ impl Session {
             return;
         }
         remember(self, &list);
-        finish(self, &list, then, Some(&looks));
+        finish(self, &list, then, |s, back| {
+            s.read_anew_looked(back, |path| looks.get(path).cloned().flatten());
+        });
     }
 
     /// Whether a background missing-media check is still to be applied ([`Session::poll_media_check`]).
