@@ -595,6 +595,31 @@ fn export_with_missing_media_fails_unless_allowed() {
         cli(&args)
     };
 
+    // B67: `run` names offline media on stderr; its JSONL, the next line and the exit code are as before.
+    let run = |out: &str| {
+        let export = json!({"id": "file.exportMedia", "params": {"path": out, "format": "png", "range": "custom", "startSeconds": 0, "endSeconds": 0.05}});
+        let script = format!("{export}\n{}\n", json!({"id": "file.newBin", "params": {"name": "after"}}));
+        let mut child = crate::filmcraft_command()
+            .args(["--project", &proj, "run", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        let o = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{err}");
+        let lines: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).expect("JSONL")).collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().all(|l| l["ok"] == true), "{lines:?}");
+        assert_eq!(lines[1]["id"], "file.newBin", "the next line still runs: {lines:?}");
+        (lines[0]["result"]["offlineMedia"].clone(), err)
+    };
+    let (offline, err) = run(&f("run-on.png"));
+    assert_eq!(offline, json!([]));
+    assert!(!err.contains("offline"), "{err}");
+
     let on = export(&f("on.png"), &[]);
     let v = json_out(&on);
     assert_eq!(v["offlineMedia"], serde_json::json!([]), "{v}");
@@ -608,6 +633,11 @@ fn export_with_missing_media_fails_unless_allowed() {
     let v: Value = serde_json::from_slice(&off.stdout).expect("the result JSON is still printed");
     assert_eq!(v["offlineMedia"][0]["item"], item, "{v}");
     assert_eq!(v["offlineMedia"][0]["status"], "missing", "{v}");
+
+    let (offline, err) = run(&f("run-off.png"));
+    assert_eq!(offline[0]["status"], "missing", "{offline}");
+    assert!(err.contains("still.png") && err.contains("missing") && err.contains("line 1"), "{err}");
+    assert_eq!(err.matches("placeholder frames").count(), 1, "one warning per result: {err}");
 
     let allowed = export(&f("allowed.png"), &["--allow-offline"]);
     let err = String::from_utf8_lossy(&allowed.stderr);
