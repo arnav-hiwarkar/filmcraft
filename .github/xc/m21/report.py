@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import sys
 
+LOCAL_EDIT_WINDOW_CAP = 2
+
 
 def gate(first, repeat):
     """Fail unless both head runs agree and each edit re-keys exactly the windows it changes."""
@@ -33,6 +35,13 @@ def gate(first, repeat):
                     f"{label}, {edit}: windows the edit does not touch were re-keyed "
                     f"(first frames {check['unaffected_changed_key']})."
                 )
+            dirty_minimum = row["counts"]["dirty_minimum"]
+            rekeyed = row["counts"]["rekeyed"]
+            if row["affected_frames"] is not None and dirty_minimum <= LOCAL_EDIT_WINDOW_CAP < rekeyed:
+                failures.append(
+                    f"{label}, {edit}: re-keyed window count {rekeyed} exceeds the local edit cap of "
+                    f"{LOCAL_EDIT_WINDOW_CAP} (including regridded windows)."
+                )
             ms = row["ms_per_segment"]
             if ms > 1:
                 failures.append(f"{label}, {edit}: {ms:.3f} ms/window exceeds 1 ms.")
@@ -43,17 +52,18 @@ def table(runs, failures):
     lines = [
         "## M21 · FilmCraft preview key cost and invalidation",
         "",
-        "M = measured on the runner. I = derived from the edit's affected frame range.",
+        "M = observed key results or measured timings on the runner. I = inferred from the edit's affected frame range.",
         "Dirty minimum counts affected segments on the original grid and uses the new grid",
         "for added frames past the original end. Segment sizes differ between key schemes.",
         "",
-        "Dependent windows overlap the edited frames and must get new keys; unaffected windows keep",
-        "their bounds (after undoing a ripple) and must keep their keys; regridded windows changed bounds.",
-        "Only the head runs are gated.",
+        "Dependent and unaffected are inferred classes. Dependent windows overlap the affected frame range,",
+        "and unaffected windows keep their bounds after accounting for a ripple. Regridded windows changed bounds.",
+        "Key matches and misses within those classes are observed. Both head runs cap local edits",
+        "with an inferred dirty minimum of at most two at two re-keyed windows, including regridded windows.",
         "",
         "| Run | Edit | Segments (M) | Re-keyed (M) | Re-keyed frames (M) | Dirty minimum (I) "
-        "| Dependent / kept key (M) | Unaffected / changed (M) | Regridded (M) | Removed (M) "
-        "| Median ms (M) | ms/segment (M) |",
+        "| Dependent (I) / kept key (M) | Unaffected (I) / changed key (M) | Regridded (M) | Removed (M) "
+        "| Whole-sequence median ms (M) | Amortized ms/segment (M) |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for label, run in runs.items():

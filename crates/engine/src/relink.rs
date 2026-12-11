@@ -17,8 +17,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use filmcraft_media::MediaInfo;
@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 
 use crate::commands::{CommandSpec, always, bad, bool_p, str_p, u64_p};
 use crate::media_pool::OfflineChange;
+use crate::media_watch::{Look, look, proxied_path};
 use crate::{EngineError, MediaPool, Result, Services, Session};
 
 /// Bytes hashed at each end of the file.
@@ -174,7 +175,7 @@ pub fn refresh(s: &mut Session) -> Vec<Missing> {
     let list = scan(&s.project, &s.media, &*s.services);
     remember(s, &list);
     if let Some(then) = then {
-        finish(s, &list, then);
+        finish(s, &list, then, None);
     }
     list
 }
@@ -197,22 +198,263 @@ fn remember(s: &mut Session, list: &[Missing]) {
 /// Each stored path a scan asked about → whether it named a file.
 type Probes = HashMap<String, bool>;
 
-/// The answers [`scan`] of `p` gets (the worker thread's half of the check), or `None` once
-/// `stop` is set: it is looked at before each question, so a check that was replaced stops asking.
+/// What a worker asks about a project, taken from it where the check starts, so a worker held up
+/// by a slow share keeps no copy of the project or the media pool.
+pub(crate) struct ToAsk {
+    /// Each media file not made offline, in project order: its stored path and the file the pool
+    /// opens there (None: a path it does not follow, which is missing), and the same of its proxy.
+    files: Vec<(Followed, Option<Followed>)>,
+    /// The stored paths whose stats a proxy's record needs if their items come back
+    /// ([`proxied_path`]), with the files the pool opens there.
+    looks: Vec<Followed>,
+}
+
+/// A stored path and the file the media pool opens there (None: it does not follow the path).
+type Followed = (String, Option<String>);
+
+impl ToAsk {
+    /// What [`scan`] of `p` asks, plus the stats of the files of `coming_back`'s items with a
+    /// proxy ([`Session::read_anew_looked`]). Following a path reads no file.
+    pub(crate) fn of(p: &Project, pool: &MediaPool, coming_back: &BTreeSet<ItemId>) -> ToAsk {
+        let follow = |path: &str| (path.to_string(), pool.follow(path).ok());
+        let mut files = Vec::new();
+        for it in p.items.values() {
+            let ItemKind::Media(m) = &it.kind else { continue };
+            let MediaRef::File { path } = &m.media else { continue };
+            if m.offline {
+                continue;
+            }
+            let proxy = match &m.proxy {
+                Some(MediaRef::File { path }) => Some(follow(path)),
+                _ => None,
+            };
+            files.push((follow(path), proxy));
+        }
+        let paths: BTreeSet<&str> = coming_back.iter().filter_map(|i| proxied_path(p, *i)).collect();
+        ToAsk { files, looks: paths.into_iter().map(follow).collect() }
+    }
+}
+
+/// Each stored path of [`ToAsk::looks`] → the stat of the file there (None: no file there).
+type Looks = HashMap<String, Option<Look>>;
+
+/// What a worker found out: [`Probes`] and [`Looks`].
+pub(crate) struct Answers {
+    pub(crate) probes: Probes,
+    looks: Looks,
+}
+
+/// The answers [`scan`] gets to `ask`'s questions (the worker thread's half of the check), or
+/// `None` once `stop` is set: it is looked at before each question, so a check that was replaced
+/// stops asking. A question another worker of the session is still waiting on the file system for
+/// is not asked again: this one waits for that answer ([`InFlight`]).
 ///
 /// One answer per stored path per check: items that share a path get the same answer, where
 /// [`scan`] asks once per item, so a file that appears or vanishes during the check can classify
 /// such items differently there but never here.
-pub(crate) fn probe(p: &Project, pool: &MediaPool, services: &dyn Services, stop: &AtomicBool) -> Option<Probes> {
+pub(crate) fn probe(ask: &ToAsk, services: &dyn Services, in_flight: &InFlight, stop: &AtomicBool) -> Option<Answers> {
     let mut probes = Probes::new();
-    scan_items(p.items.values(), |path| {
-        // stopped: say "there" so no proxy is asked about either; the answers are thrown away
+    let mut exists = |(path, file): &Followed| -> Option<bool> {
         if stop.load(Ordering::Relaxed) {
-            return true;
+            return None;
         }
-        *probes.entry(path.to_string()).or_insert_with(|| file_exists(pool, services, path))
-    });
-    (!stop.load(Ordering::Relaxed)).then_some(probes)
+        if let Some(&there) = probes.get(path) {
+            return Some(there);
+        }
+        let there = match file {
+            Some(file) => in_flight.there(file, stop, || services.file_size(file).is_ok())?,
+            None => false,
+        };
+        probes.insert(path.clone(), there);
+        Some(there)
+    };
+    for (media, proxy) in &ask.files {
+        if exists(media)?
+            && let Some(proxy) = proxy
+        {
+            exists(proxy)?;
+        }
+    }
+    let mut looks = Looks::new();
+    for (path, file) in &ask.looks {
+        let seen = match file {
+            Some(file) if probes.get(path) == Some(&true) => in_flight.look(file, stop, || {
+                let seen = look(file);
+                #[cfg(test)]
+                in_flight.run_after_look(file);
+                seen
+            })?,
+            _ => None,
+        };
+        looks.insert(path.clone(), seen);
+    }
+    (!stop.load(Ordering::Relaxed)).then_some(Answers { probes, looks })
+}
+
+/// The file questions a session's workers are waiting on the file system for, by the file asked
+/// about, whatever the question (is it there, or its stat for a proxy's record). A check replaced
+/// while its worker waits on a slow share leaves that worker behind (it cannot be stopped inside a
+/// file call); the checks after it wait for that call to end instead of making another about the
+/// same file, and leave when stopped, so however often a check is replaced, one call per file is in
+/// flight and one thread waits in it.
+#[derive(Default)]
+pub(crate) struct InFlight {
+    asked: Mutex<HashMap<String, Arc<Answer>>>,
+    /// Called on a worker after each stat for a proxy's record, still in flight (tests hold it there).
+    #[cfg(test)]
+    pub(crate) after_look: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+}
+
+/// The answer to a question in flight about a file.
+enum Reply {
+    /// Whether the file is there.
+    There(bool),
+    /// Its stat for a proxy's record ([`look`]).
+    Looked(Option<Look>),
+}
+
+/// The answer to a question in flight, given once by the worker that asked it.
+struct Answer {
+    state: Mutex<Asking>,
+    given: Condvar,
+}
+
+enum Asking {
+    Waiting,
+    Given(Reply),
+    /// The worker asking died in the call: the next to ask asks again.
+    Abandoned,
+}
+
+/// How long a worker waiting for another's answer goes between looks at its stop flag.
+const STOP_LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+
+impl InFlight {
+    /// Whether `file` is there ([`Self::ask`]).
+    fn there(&self, file: &str, stop: &AtomicBool, question: impl FnOnce() -> bool) -> Option<bool> {
+        self.ask(
+            file,
+            stop,
+            || Reply::There(question()),
+            |reply| match reply {
+                Reply::There(there) => Some(*there),
+                Reply::Looked(_) => None,
+            },
+        )
+    }
+
+    /// The stat of `file` for a proxy's record ([`Self::ask`]).
+    fn look(&self, file: &str, stop: &AtomicBool, question: impl FnOnce() -> Option<Look>) -> Option<Option<Look>> {
+        self.ask(
+            file,
+            stop,
+            || Reply::Looked(question()),
+            |reply| match reply {
+                Reply::Looked(seen) => Some(seen.clone()),
+                Reply::There(_) => None,
+            },
+        )
+    }
+
+    #[cfg(test)]
+    fn run_after_look(&self, file: &str) {
+        let hook = self.after_look.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(hook) = hook {
+            hook(file);
+        }
+    }
+
+    /// `question` about `file`, asked by this worker when no call about `file` is in flight. While
+    /// one is, it waits for it to end: the same question takes its answer; another question (or a
+    /// call whose worker died) is asked once it has ended. `None` once `stop` is set: it is looked
+    /// at before each call is made, and while waiting, so a replaced check makes no new call.
+    fn ask<T>(&self, file: &str, stop: &AtomicBool, question: impl FnOnce() -> Reply, mine: impl Fn(&Reply) -> Option<T>) -> Option<T> {
+        let mut question = Some(question);
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let (answer, asking) = {
+                let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+                match asked.get(file) {
+                    Some(answer) => (answer.clone(), false),
+                    None => {
+                        let answer = Arc::new(Answer { state: Mutex::new(Asking::Waiting), given: Condvar::new() });
+                        asked.insert(file.to_string(), answer.clone());
+                        (answer, true)
+                    }
+                }
+            };
+            if asking {
+                let asker = Asker { in_flight: self, file, answer };
+                let reply = question.take().map(|q| q())?;
+                let value = mine(&reply);
+                asker.give(reply);
+                return value;
+            }
+            let mut state = answer.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                match &*state {
+                    Asking::Given(reply) => match mine(reply) {
+                        Some(value) => return Some(value),
+                        // another question about the file: its call has ended, so ask ours
+                        None => break,
+                    },
+                    Asking::Abandoned => break,
+                    Asking::Waiting => {}
+                }
+                if stop.load(Ordering::Relaxed) {
+                    return None;
+                }
+                state = answer.given.wait_timeout(state, STOP_LOOK).unwrap_or_else(PoisonError::into_inner).0;
+            }
+        }
+    }
+}
+
+/// The worker asking a question in flight. Given its answer, or dropped unanswered (a panic in the
+/// call), it takes the question out of flight, then wakes the workers waiting for it, so one that
+/// asks again next finds no call in flight.
+struct Asker<'a> {
+    in_flight: &'a InFlight,
+    file: &'a str,
+    answer: Arc<Answer>,
+}
+
+impl Asker<'_> {
+    fn out_of_flight(&self) {
+        let mut asked = self.in_flight.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        if asked.get(self.file).is_some_and(|a| Arc::ptr_eq(a, &self.answer)) {
+            asked.remove(self.file);
+        }
+    }
+
+    fn give(self, reply: Reply) {
+        self.out_of_flight();
+        *self.answer.state.lock().unwrap_or_else(PoisonError::into_inner) = Asking::Given(reply);
+        // dropped: wakes the waiters
+    }
+}
+
+impl Drop for Asker<'_> {
+    fn drop(&mut self) {
+        self.out_of_flight();
+        let mut state = self.answer.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, Asking::Waiting) {
+            *state = Asking::Abandoned;
+        }
+        drop(state);
+        self.answer.given.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl InFlight {
+    /// How many workers wait for a call about a file another made.
+    pub(crate) fn waiting(&self) -> usize {
+        // each answer in flight is held by the map, its asker and each worker waiting for it
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner).values().map(|a| Arc::strong_count(a).saturating_sub(2)).sum()
+    }
 }
 
 /// The missing-media check after an open, a recovery or an import ([`Session::media_check`]).
@@ -223,6 +465,8 @@ pub struct MediaCheck {
     /// build has no threads and always does.
     pub background: bool,
     pending: Option<Pending>,
+    /// The file questions its workers are waiting on, shared by every check of the session.
+    pub(crate) in_flight: Arc<InFlight>,
     /// The last background check could not finish (no worker thread, or it panicked): the
     /// missing list is not known to be complete until a scan fills it in ([`take_over_check`]).
     unchecked: bool,
@@ -232,8 +476,14 @@ pub struct MediaCheck {
 struct Pending {
     /// [`Session::document_epoch`] when it began: its answers are about that document only.
     epoch: u64,
-    worker: JoinHandle<Option<Probes>>,
+    worker: JoinHandle<Option<Answers>>,
     then: Then,
+    /// Each stored path the worker takes a stat at for a proxy's record ([`ToAsk::looks`]) → the
+    /// file the pool opened there and the latest read at the path ([`Seen::read`]) when the check
+    /// began: a stat is applied only where both still stand.
+    ///
+    /// [`Seen::read`]: crate::media_watch::Seen::read
+    looked_from: HashMap<String, (Option<String>, Option<FileRecord>)>,
     /// Stops the worker when the check is dropped (replaced, taken over or of another document).
     /// A worker inside a slow file call ends once that call returns: it asks nothing more.
     _stop: StopOnDrop,
@@ -317,7 +567,7 @@ impl Checked {
 fn check(s: &mut Session, mut then: Then) -> Checked {
     if !s.media_check.background || cfg!(target_arch = "wasm32") {
         let list = refresh(s);
-        finish(s, &list, then);
+        finish(s, &list, then, None);
         return Checked::Done(list);
     }
     // A check still running for this document is replaced, but what it still had to do is not
@@ -332,10 +582,12 @@ fn check(s: &mut Session, mut then: Then) -> Checked {
 /// (and the user told) when no worker thread could be started.
 fn start(s: &mut Session, then: Then) -> bool {
     let stop = Arc::new(AtomicBool::new(false));
-    let (project, pool, services, flag) = (s.project.clone(), s.media.clone(), s.services.clone(), stop.clone());
-    match std::thread::Builder::new().name("missing-media".into()).spawn(move || probe(&project, &pool, &*services, &flag)) {
+    let ask = ToAsk::of(&s.project, &s.media, &may_come_back(s, &then));
+    let looked_from = ask.looks.iter().map(|(path, file)| (path.clone(), (file.clone(), latest_read(s, path)))).collect();
+    let (services, in_flight, flag) = (s.services.clone(), s.media_check.in_flight.clone(), stop.clone());
+    match std::thread::Builder::new().name("missing-media".into()).spawn(move || probe(&ask, &*services, &in_flight, &flag)) {
         Ok(worker) => {
-            s.media_check.pending = Some(Pending { epoch: s.document_epoch, worker, then, _stop: StopOnDrop(stop) });
+            s.media_check.pending = Some(Pending { epoch: s.document_epoch, worker, then, looked_from, _stop: StopOnDrop(stop) });
             true
         }
         // never on this thread instead: it may be the interface's, and the share may be slow
@@ -354,24 +606,46 @@ fn not_checked(s: &mut Session, why: &str) {
     s.error_toast("media.findMissing", "Media files could not be checked; File > Link Media… checks them again");
 }
 
+/// The latest read of the file at stored path `path` ([`crate::media_watch::Seen::read`]).
+fn latest_read(s: &Session, path: &str) -> Option<FileRecord> {
+    s.media_stamps.get(path).and_then(|seen| seen.read.clone())
+}
+
+/// The items `then` asks to have their slates dropped if they came back: those missing before the
+/// check, and after an import every item the media pool holds an offline record for now.
+fn may_come_back(s: &Session, then: &Then) -> BTreeSet<ItemId> {
+    let mut items = then.was_missing.clone();
+    if then.imported {
+        items.extend(s.project.items.keys().copied().filter(|i| s.media.offline_status(*i).is_some()));
+    }
+    items
+}
+
+/// Of [`may_come_back`], the items `list` does not list missing or offline.
+fn coming_back(s: &Session, list: &[Missing], then: &Then) -> Vec<ItemId> {
+    let gone: BTreeSet<ItemId> = list.iter().filter(|m| matches!(m.status, "missing" | "offline")).map(|m| ItemId(m.item)).collect();
+    may_come_back(s, then).into_iter().filter(|i| !gone.contains(i)).collect()
+}
+
 /// The work a check leaves after [`remember`]ing its list. Items that came back are worked out
 /// now, not when the check began: their sources (and cached slates) are dropped, and the view is
 /// refreshed ([`Session::bump_view`]) so no frame cached under the current revision shows the slate.
-fn finish(s: &mut Session, list: &[Missing], then: Then) {
+/// A proxy's record is read anew from the stats a worker took (`looks`), or, with none, from stats
+/// taken here.
+fn finish(s: &mut Session, list: &[Missing], then: Then, looks: Option<&Looks>) {
     if then.opened {
         say_missing(s, list);
     }
-    let mut back = then.was_missing;
-    if then.imported {
-        back.extend(s.project.items.keys().copied().filter(|i| s.media.offline_status(*i).is_some()));
-    }
-    back.retain(|i| !s.offline.missing.contains(i));
+    let back = coming_back(s, list, &then);
     for item in &back {
         s.media.remove(*item);
     }
     if !back.is_empty() {
         // the pool opens each anew, so the file as it is now is what the item reads
-        s.read_anew(&back.iter().copied().collect::<Vec<_>>());
+        match looks {
+            Some(looks) => s.read_anew_looked(&back, |path| looks.get(path).cloned().flatten()),
+            None => s.read_anew(&back),
+        }
         s.bump_view();
     }
 }
@@ -394,25 +668,41 @@ impl Session {
         if !self.media_check.pending.as_ref().is_some_and(|p| p.worker.is_finished()) {
             return;
         }
-        let Some(Pending { worker, then, .. }) = self.media_check.pending.take() else { return };
+        let Some(Pending { worker, then, looked_from, .. }) = self.media_check.pending.take() else { return };
         // `Err` is a panic on the worker; `None` a stop, which a pending check never gets
-        let Ok(Some(probes)) = worker.join() else {
+        let Ok(Some(answers)) = worker.join() else {
             not_checked(self, "the worker thread stopped");
             return;
         };
         let mut unknown = false;
         let list = scan_items(self.project.items.values(), |path| {
-            probes.get(path).copied().unwrap_or_else(|| {
+            answers.probes.get(path).copied().unwrap_or_else(|| {
                 unknown = true;
                 true
             })
         });
+        // an item coming back whose proxy needs a stat the worker did not take (it came to need
+        // one after the check began)
+        unknown |= coming_back(self, &list, &then).iter().any(|i| proxied_path(&self.project, *i).is_some_and(|path| !answers.looks.contains_key(path)));
+        // A stat the worker took is applied only to what it was taken of. Where the pool now opens
+        // another file at the path, it is of the wrong file: the check runs again. Where the path
+        // has a newer read (the media watcher's, an import's, a link's), that read stands: the stat
+        // may have been taken before it, and would replace it with an older, unidentified record.
+        let mut looks = answers.looks;
+        for (path, seen) in &mut looks {
+            let Some((file, read)) = looked_from.get(path) else { continue };
+            if self.media.follow(path).ok() != *file {
+                unknown = true;
+            } else if latest_read(self, path) != *read {
+                *seen = None;
+            }
+        }
         if unknown {
             start(self, then);
             return;
         }
         remember(self, &list);
-        finish(self, &list, then);
+        finish(self, &list, then, Some(&looks));
     }
 
     /// Whether a background missing-media check is still to be applied ([`Session::poll_media_check`]).

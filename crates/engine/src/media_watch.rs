@@ -105,29 +105,58 @@ pub(crate) struct PendingReads {
     reads: Arc<Mutex<Vec<(Due, FileRecord)>>>,
 }
 
+/// What a stat of a file the media pool opens tells: the file, and the record the stat gives, with
+/// no identity ([`due_reads`]). None: no file there, or a host without stamps (the browser).
+#[derive(Clone, Debug)]
+pub(crate) struct Look {
+    file: String,
+    stat: FileRecord,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many files [`look`] took a stat of on this thread.
+    pub(crate) static LOOKED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The stat a read anew of `file` (a path the pool opens) starts from. Touches the file system:
+/// a background missing-media check takes it on its worker ([`Session::read_anew_looked`]).
+pub(crate) fn look(file: &str) -> Option<Look> {
+    #[cfg(test)]
+    LOOKED_HERE.with(|n| n.set(n.get() + 1));
+    let now = stamp(file)?;
+    Some(Look { file: file.to_string(), stat: FileRecord { file: crate::doc_path::spelled_out(file), stamp: Some(now), identity: None } })
+}
+
+/// The stored path of `item` when its record may need a read anew: file media, not made offline,
+/// with a proxy made from a recorded file ([`due_reads`]).
+pub(crate) fn proxied_path(p: &Project, item: ItemId) -> Option<&str> {
+    let m = p.item(item).and_then(|it| it.as_media()).filter(|m| !m.offline && m.proxy_made_from.is_some())?;
+    let MediaRef::File { path } = &m.media else { return None };
+    Some(path)
+}
+
 /// The reads anew that `items`' records need where the pool opens their files anew without the
-/// watcher: those of items with a proxy made from a recorded file (file media not made offline)
-/// whose record may no longer describe the file their path reaches now (another file, another
-/// stamp, or no identity), each path once, from a stat of each file and nothing read. Nothing
-/// compares the record of an item without such a proxy before the watcher's next look, which
-/// compares its file with it, so it is left as recorded, at no read: opening a project of
-/// thousands of clips reads only what its proxies need. A file that isn't there, or a host without
-/// stamps (the browser), is due no read.
-fn due_reads(p: &Project, pool: &MediaPool, items: &[ItemId]) -> Vec<Due> {
+/// watcher: those of items with a proxy made from a recorded file ([`proxied_path`]) whose record
+/// may no longer describe the file their path reaches now (another file, another stamp, or no
+/// identity), each path once, from `look`, the stat of the file at each stored path, and nothing
+/// read. Nothing compares the record of an item without such a proxy before the watcher's next
+/// look, which compares its file with it, so it is left as recorded, at no read: opening a project
+/// of thousands of clips reads only what its proxies need. A file that isn't there, or a host
+/// without stamps (the browser), is due no read.
+fn due_reads(p: &Project, items: &[ItemId], mut look: impl FnMut(&str) -> Option<Look>) -> Vec<Due> {
     let mut due: BTreeMap<String, Due> = BTreeMap::new();
     for &item in items {
-        let Some(m) = p.item(item).and_then(|it| it.as_media()).filter(|m| !m.offline && m.proxy_made_from.is_some()) else { continue };
-        let MediaRef::File { path } = &m.media else { continue };
+        let Some(path) = proxied_path(p, item) else { continue };
         if due.contains_key(path) {
             continue;
         }
-        let Ok(file) = pool.follow(path) else { continue };
-        let Some(now) = stamp(&file) else { continue };
-        let spelled = crate::doc_path::spelled_out(&file);
-        if m.last_read.as_ref().is_some_and(|r| r.file == spelled && r.stamp == Some(now) && r.identity.is_some()) {
+        let Some(Look { file, stat }) = look(path) else { continue };
+        let last_read = p.item(item).and_then(|it| it.as_media()).and_then(|m| m.last_read.as_ref());
+        if last_read.is_some_and(|r| r.file == stat.file && r.stamp == stat.stamp && r.identity.is_some()) {
             continue;
         }
-        due.insert(path.clone(), Due { path: path.clone(), file, stat: FileRecord { file: spelled, stamp: Some(now), identity: None } });
+        due.insert(path.to_string(), Due { path: path.to_string(), file, stat });
     }
     due.into_values().collect()
 }
@@ -343,7 +372,14 @@ impl Session {
     /// an edit; the items' identities, which relinking checks against, are left as import or a
     /// link recorded them.
     pub(crate) fn read_anew(&mut self, items: &[ItemId]) {
-        let due = due_reads(&self.project, &self.media, items);
+        let pool = self.media.clone();
+        self.read_anew_looked(items, |path| pool.follow(path).ok().and_then(|file| look(&file)));
+    }
+
+    /// [`Self::read_anew`] with the stat of the file at each stored path already taken (`looked`,
+    /// on a background check's worker), so nothing here touches the file system.
+    pub(crate) fn read_anew_looked(&mut self, items: &[ItemId], looked: impl FnMut(&str) -> Option<Look>) {
+        let due = due_reads(&self.project, items, looked);
         if due.is_empty() {
             return;
         }
