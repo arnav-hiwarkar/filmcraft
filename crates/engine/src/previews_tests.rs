@@ -210,13 +210,16 @@ fn trimming_a_clip_tail_preserves_its_earlier_preview_window() {
     let before = preview(&s, 47).unwrap().to_rgba8();
     assert!(preview(&s, 48).is_some());
 
-    s.edit_sequence("trim the last two frames", |q, _, _| {
-        q.find_item_mut(tint).unwrap().1.duration = rate.tick_of(50);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(preview(&s, 47).unwrap().to_rgba8(), before, "the earlier window still plays from cache");
-    assert!(preview(&s, 48).is_none(), "the shortened tail window needs a fresh preview");
+    for frames in [50, 49] {
+        s.edit_sequence("trim the tail", |q, _, _| {
+            q.find_item_mut(tint).unwrap().1.duration = rate.tick_of(frames);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(preview(&s, 47).unwrap().to_rgba8(), before, "the earlier window still plays from cache after trimming to {frames} frames");
+        assert!(preview(&s, 48).is_none(), "the shortened tail window needs a fresh preview after trimming to {frames} frames");
+        s.execute("edit.undo", json!({})).unwrap();
+    }
     let _ = std::fs::remove_dir_all(s.previews.dir().unwrap());
 }
 
